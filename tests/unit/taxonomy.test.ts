@@ -28,6 +28,9 @@ describe('error taxonomy (docs/api.md §2/§4)', () => {
     for (const code of REVIEW_ROW_ERRORS) {
       expect(code).toMatch(/^[a-z0-9_]+$/);
     }
+    // Watchdog overrun code (BUG 1 fix) is part of the closed set.
+    expect(REVIEW_ROW_ERRORS).toContain('stage_timeout');
+    expect(REVIEW_ROW_ERRORS).toContain('stale_timeout');
   });
 
   it('404 and private share the same generic copy (no existence oracle)', () => {

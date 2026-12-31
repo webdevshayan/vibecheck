@@ -24,6 +24,8 @@ let appPort = 0;
 let ghPort = 0;
 let llmPort = 0;
 let dbPath = '';
+/** BUG 2 E2E: when true the mock tarball endpoint 500s (simulated transient failure). */
+let flakyTarballFails = false;
 
 const OWNER = 'fixture';
 const NAME = 'good-repo';
@@ -144,6 +146,7 @@ beforeAll(async () => {
       return { status: 200, body: Buffer.from(JSON.stringify([{ sha }])) };
     }
     if (url.includes('/tarball/')) {
+      if (flakyTarballFails) return { status: 500, body: Buffer.from('boom') };
       const tar = owner === OWNER && name === NAME ? buildTarGzE2E() : buildMiniTarGz(owner, name);
       return { status: 200, body: tar, headers: { 'content-type': 'application/x-gzip' } };
     }
@@ -429,5 +432,44 @@ describe('VibeCheck E2E — booted app with mocked GitHub + LLM', () => {
       const key = String(row['key']);
       expect(key).toMatch(/^[0-9a-f]{64}$/);
     }
+  });
+
+  it('BUG 2: a failed review does not poison the cache — retry re-runs the same row', async () => {
+    const client = dbClient();
+    // flaky/failing-repo: the mock tarball endpoint 500s on the FIRST call only.
+    flakyTarballFails = true;
+    await submitViaServerAction('https://github.com/flaky/failing-repo', '203.0.113.90');
+    await waitFor(async () => {
+      const rows = await client.execute("SELECT status FROM reviews WHERE owner = 'flaky'");
+      return (rows.rows[0]?.['status'] as string) === 'failed';
+    }, 30_000, 'first attempt to fail');
+    const failedRows = await client.execute("SELECT id, slug FROM reviews WHERE owner = 'flaky'");
+    const failedId = Number(failedRows.rows[0]?.['id']);
+    const failedSlug = String(failedRows.rows[0]?.['slug']);
+    expect(failedSlug).toMatch(/^[A-Za-z0-9_-]{22}$/);
+
+    // The failure page renders the safe error.
+    const failedRes = await fetch(`http://127.0.0.1:${appPort}/review/${failedId}`);
+    expect(failedRes.status).toBe(200);
+    const failedHtml = await failedRes.text();
+    expect(failedHtml).toContain('try again');
+
+    // Resubmit: same row (id + slug kept), re-run to done, share page renders.
+    flakyTarballFails = false;
+    await submitViaServerAction('https://github.com/flaky/failing-repo', '203.0.113.90');
+    await waitFor(async () => {
+      const rows = await client.execute("SELECT status FROM reviews WHERE id = " + failedId);
+      return (rows.rows[0]?.['status'] as string) === 'done';
+    }, 30_000, 'retry to complete');
+    const doneRows = await client.execute("SELECT id, slug, error FROM reviews WHERE owner = 'flaky'");
+    expect(doneRows.rows).toHaveLength(1); // no duplicate row was created
+    expect(Number(doneRows.rows[0]?.['id'])).toBe(failedId);
+    expect(String(doneRows.rows[0]?.['slug'])).toBe(failedSlug);
+    expect(doneRows.rows[0]?.['error']).toBeNull();
+
+    const shareRes = await fetch(`http://127.0.0.1:${appPort}/r/${failedSlug}`);
+    expect(shareRes.status).toBe(200);
+    const shareHtml = await shareRes.text();
+    expect(shareHtml).toContain('flaky/failing-repo');
   });
 });

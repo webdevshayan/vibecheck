@@ -6,6 +6,13 @@ import type { GradeLetter, ReportCard } from '@/lib/report-card/types';
 
 export const dynamic = 'force-dynamic';
 
+/**
+ * The landing route also dispatches the submitReview server action (POST) and
+ * runs the whole pipeline via after() — raise the function duration from the
+ * ~10s default to the documented 60s budget (docs/architecture.md §6).
+ */
+export const maxDuration = 60;
+
 const STEPS = [
   {
     n: '1',

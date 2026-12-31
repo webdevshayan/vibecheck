@@ -38,6 +38,8 @@ export interface ExtractOptions {
   maxTextBytes: number;
   /** Wall-clock ceiling for the whole download+extract (security.md §3 total 30s). */
   deadlineMs?: number;
+  /** Called the moment the deadline fires so the caller can abort the stream. */
+  onDeadline?: () => void;
 }
 
 export interface ExtractedTree {
@@ -130,12 +132,16 @@ class ByteReader {
     private readonly iter: AsyncIterator<Uint8Array>,
     private readonly maxDecompressedBytes: number,
     private readonly deadline: number,
+    private readonly onDeadline?: () => void,
   ) {}
 
   private track(buf: Buffer): void {
     this.decompressedBytes += buf.length;
     if (this.decompressedBytes > this.maxDecompressedBytes) throw new DecompressionBombError();
-    if (Date.now() > this.deadline) throw new Error('tarball_timeout');
+    if (Date.now() > this.deadline) {
+      this.onDeadline?.();
+      throw new Error('tarball_timeout');
+    }
   }
 
   async fill(): Promise<void> {
@@ -279,7 +285,7 @@ export async function extractTarball(body: ReadableStream<Uint8Array>, opts: Ext
 
   try {
     const iter = decompressed[Symbol.asyncIterator]();
-    const reader = new ByteReader(iter, opts.maxDecompressedBytes, deadline);
+    const reader = new ByteReader(iter, opts.maxDecompressedBytes, deadline, opts.onDeadline);
 
     const scanned: Array<{ path: string; size: number; data: Buffer | null }> = [];
     for await (const entry of tarEntries(reader, opts.maxFiles)) {

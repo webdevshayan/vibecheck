@@ -24,6 +24,7 @@ export const REVIEW_ROW_ERRORS = [
   'github_quota',
   'internal',
   'stale_timeout',
+  'stage_timeout',
 ] as const;
 
 export type ReviewRowError = (typeof REVIEW_ROW_ERRORS)[number];

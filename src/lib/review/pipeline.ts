@@ -6,7 +6,15 @@ import { extractTarball, DecompressionBombError, type ExtractedTree } from '../g
 import { parseRepoUrl } from '../github/guard';
 import { getAppConfig } from '../config';
 import type { ReviewErrorCode } from '../errors';
-import { insertPendingReview, findCached, completeReview, failReview, updateReviewStatus } from '../db/reviews';
+import {
+  insertPendingReview,
+  findCached,
+  completeReview,
+  failReview,
+  updateReviewStatus,
+  resetFailedReview,
+  STALE_REVIEW_MS,
+} from '../db/reviews';
 import { ensureSchema } from '../db/client';
 import { generateSlug } from '../slug';
 import { summarizeFindings as summarize } from '../llm/summarize';
@@ -47,6 +55,32 @@ export class GithubTokenMissingError extends Error {
   }
 }
 
+/** Stage budgets from docs/architecture.md §6 (total stays under the 60s hard ceiling). */
+export interface ReviewBudgets {
+  /** Tarball download + extraction (docs: ≤20s). */
+  fetchMs: number;
+  /** 9 deterministic checks (docs: ≤5s). */
+  analyzeMs: number;
+  /** LLM summarize (docs: ≤15s; the LLM client itself times out at 12s). */
+  summarizeMs: number;
+  /** Whole-pipeline backstop before the 60s function limit. */
+  totalMs: number;
+}
+
+export const DEFAULT_BUDGETS: ReviewBudgets = {
+  fetchMs: 20_000,
+  analyzeMs: 5_000,
+  summarizeMs: 15_000,
+  totalMs: 55_000,
+};
+
+export class StageTimeoutError extends Error {
+  constructor(public readonly stage: string) {
+    super(`stage_timeout_${stage}`);
+    this.name = 'StageTimeoutError';
+  }
+}
+
 export async function submitReviewPipeline(rawUrl: string): Promise<PipelineResult> {
   // 1. parse + validate URL (the only place input is parsed — security.md §2)
   const guard = parseRepoUrl(rawUrl);
@@ -68,13 +102,18 @@ export async function submitReviewPipeline(rawUrl: string): Promise<PipelineResu
 
     const headSha = await getHeadSha(guard.owner, guard.name, meta.defaultBranch);
 
-    // 4. cache lookup (owner,name,sha)
+    // 4. cache lookup (owner,name,sha) — succeeded rows ONLY (status='done').
     const cached = await findCached(guard.owner, guard.name, headSha);
     if (cached) {
       return { ok: true, id: cached.id, slug: cached.slug, cached: true, ctx: null };
     }
 
-    // 5. insert pending row (+slug) so /review/{id} exists immediately
+    // 5. insert pending row (+slug) so /review/{id} exists immediately.
+    // On UNIQUE(owner,name,sha) conflict the caller adopts the existing row:
+    //   - done   → treat as a cache hit (race with findCached)
+    //   - failed or stale-non-terminal → cache MISS: reset in place (keep id/slug)
+    //     and re-run the pipeline, so transient failures are always retryable
+    //   - pending & fresh → coalesce: the in-flight run owns it; just poll
     const { row, adopted } = await insertPendingReview({
       repoUrl: guard.canonicalUrl,
       owner: guard.owner,
@@ -82,15 +121,33 @@ export async function submitReviewPipeline(rawUrl: string): Promise<PipelineResu
       sha: headSha,
       slug: generateSlug(),
     });
-    void adopted;
 
-    return {
-      ok: true,
+    const makeCtx = (): ReviewContext => ({
       id: row.id,
-      slug: row.slug,
-      cached: false,
-      ctx: { id: row.id, owner: guard.owner, name: guard.name, sha: headSha, defaultBranch: meta.defaultBranch, meta },
-    };
+      owner: guard.owner,
+      name: guard.name,
+      sha: headSha,
+      defaultBranch: meta.defaultBranch,
+      meta,
+    });
+
+    if (!adopted) {
+      // Row we just created — we own the run.
+      return { ok: true, id: row.id, slug: row.slug, cached: false, ctx: makeCtx() };
+    }
+    if (row.status === 'done') {
+      return { ok: true, id: row.id, slug: row.slug, cached: true, ctx: null };
+    }
+
+    const isStale = row.status !== 'done' && Date.now() - row.createdAt > STALE_REVIEW_MS;
+    if (row.status === 'failed' || isStale) {
+      // Reset synchronously so /review/{id} never flashes the old failure.
+      await resetFailedReview(row.id);
+      return { ok: true, id: row.id, slug: row.slug, cached: false, ctx: makeCtx() };
+    }
+
+    // Fresh pending row from a concurrent submission — coalesce on it.
+    return { ok: true, id: row.id, slug: row.slug, cached: false, ctx: null };
   } catch (err) {
     if (err instanceof RepoAccessError) return { ok: false, code: 'repo_not_found' };
     if (err instanceof GithubTokenMissingError || (err instanceof Error && err.message === 'github_token_missing')) {
@@ -103,38 +160,84 @@ export async function submitReviewPipeline(rawUrl: string): Promise<PipelineResu
 }
 
 function rowErrorFor(err: unknown): string {
+  if (err instanceof StageTimeoutError) return 'stage_timeout';
   if (err instanceof TarballTooLargeError) return 'tarball_too_large';
   if (err instanceof DecompressionBombError) return 'decompression_bomb';
   if (err instanceof RepoAccessError) return 'github_404';
-  if (err instanceof Error && err.message === 'github_quota_exhausted') return 'github_quota';
+  if (err instanceof Error && (err.message === 'github_quota_exhausted' || err.message === 'tarball_timeout')) {
+    return err.message === 'tarball_timeout' ? 'stage_timeout' : 'github_quota';
+  }
   return 'internal';
 }
 
+/**
+ * Watchdog: race a stage promise against its budget. On overrun the deadline
+ * callback aborts the underlying work (e.g. cancels the tarball stream) so a
+ * silent stream can never hang the function past the duration limit, and the
+ * review row is failed with `stage_timeout` instead of sticking forever.
+ */
+async function withStageDeadline<T>(
+  work: Promise<T>,
+  budgetMs: number,
+  stage: string,
+  onTimeout: () => void,
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      onTimeout();
+      reject(new StageTimeoutError(stage));
+    }, Math.max(1, budgetMs));
+  });
+  // The abandoned work must never produce an unhandled rejection.
+  work.catch(() => undefined);
+  try {
+    return await Promise.race([work, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Steps 6–10 (architecture.md §5). Runs after the action's response via after(). */
-export async function executeReview(ctx: ReviewContext): Promise<void> {
+export async function executeReview(ctx: ReviewContext, budgets: ReviewBudgets = DEFAULT_BUDGETS): Promise<void> {
   const startedAt = Date.now();
   const cfg = getAppConfig();
   try {
-    // 6. tarball → capped extraction
+    // 6. tarball → capped extraction, raced against the fetch budget so a hung
+    // stream cannot outlive the function (docs/architecture.md §6: ≤20s).
     await updateReviewStatus(ctx.id, 'fetching');
-    const tarball = await getTarballStream(ctx.owner, ctx.name, ctx.defaultBranch);
-    const extracted: ExtractedTree = await extractTarball(tarball.body, {
-      maxCompressedBytes: cfg.tarballMaxBytes,
-      maxDecompressedBytes: 200 * 1024 * 1024,
-      maxFiles: 50_000,
-      maxTextBytes: 100 * 1024 * 1024,
-    });
+    let cancelBody: (() => void) | null = null;
+    const fetchStage = (async (): Promise<ExtractedTree> => {
+      const tarball = await getTarballStream(ctx.owner, ctx.name, ctx.defaultBranch);
+      cancelBody = () => {
+        tarball.body.cancel().catch(() => undefined);
+      };
+      return extractTarball(tarball.body, {
+        maxCompressedBytes: cfg.tarballMaxBytes,
+        maxDecompressedBytes: 200 * 1024 * 1024,
+        maxFiles: 50_000,
+        maxTextBytes: 100 * 1024 * 1024,
+        deadlineMs: budgets.fetchMs,
+        onDeadline: () => cancelBody?.(),
+      });
+    })();
+    const extracted = await withStageDeadline(fetchStage, budgets.fetchMs, 'fetching', () => cancelBody?.());
 
-    // 7. checks (synchronous, <5s budget)
+    // 7. checks (synchronous, docs budget ≤5s)
     await updateReviewStatus(ctx.id, 'analyzing');
+    const analyzeDeadline = startedAt + budgets.fetchMs + budgets.analyzeMs;
+    if (Date.now() > analyzeDeadline) throw new StageTimeoutError('analyzing');
     const findings = runAllChecks(extracted.tree, ctx.meta);
 
     // 8. pure engine
     const card = computeReportCard(findings);
     if (!card.grades) throw new Error('no_gradable_checks');
+    if (Date.now() > analyzeDeadline) throw new StageTimeoutError('analyzing');
 
     // 9. LLM summarize — structured findings ONLY, output untrusted/validated.
     // On timeout/invalid output this is null and the card renders grades-only.
+    const summarizeDeadline = analyzeDeadline + budgets.summarizeMs;
+    if (Date.now() > summarizeDeadline) throw new StageTimeoutError('summarizing');
     await updateReviewStatus(ctx.id, 'summarizing');
     const llmSummary = await summarize(
       {
@@ -150,6 +253,10 @@ export async function executeReview(ctx: ReviewContext): Promise<void> {
       },
       extracted.tree,
     );
+    if (Date.now() > summarizeDeadline) throw new StageTimeoutError('summarizing');
+
+    // Whole-pipeline backstop (docs: 60s hard ceiling — persist before it).
+    if (Date.now() > startedAt + budgets.totalMs) throw new StageTimeoutError('total');
 
     // 10. persist completion
     await completeReview(ctx.id, {

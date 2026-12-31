@@ -105,6 +105,18 @@ export async function failReview(id: number, error: string): Promise<void> {
   await getDb().update(reviews).set({ status: 'failed', error }).where(eq(reviews.id, id));
 }
 
+/**
+ * Prepare a failed (or stale non-terminal) row for a re-run: keep id and slug
+ * (slugs are immutable — data-model.md §3), clear all completion fields and
+ * bump createdAt so the stale-row reconciler grants the retry a fresh window.
+ */
+export async function resetFailedReview(id: number, now: number = Date.now()): Promise<void> {
+  await getDb()
+    .update(reviews)
+    .set({ status: 'pending', error: null, grades: null, findings: null, llmSummary: null, durationMs: null, createdAt: now })
+    .where(eq(reviews.id, id));
+}
+
 export async function listRecentDone(limit: number): Promise<ReviewRow[]> {
   return getDb()
     .select()

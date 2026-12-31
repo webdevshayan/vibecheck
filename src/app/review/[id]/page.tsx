@@ -5,6 +5,10 @@ import { ProgressView, ReviewFailure } from '@/components/ProgressView';
 
 export const dynamic = 'force-dynamic';
 
+// Retry submissions post through the landing page, but keep this segment at the
+// documented budget too (the poller's reconciliation and action calls land here).
+export const maxDuration = 60;
+
 /**
  * /review/{id} — live progress (docs/api.md §1). RSC reads the row; done →
  * redirect to /r/{slug}; failed → safe error; otherwise the client poller.
