@@ -1,4 +1,10 @@
 import { ReviewForm } from '@/components/ReviewForm';
+import { ensureSchema } from '@/lib/db/client';
+import { listRecentDone } from '@/lib/db/reviews';
+import { LETTER_COLORS } from '@/lib/report-card/letters';
+import type { GradeLetter, ReportCard } from '@/lib/report-card/types';
+
+export const dynamic = 'force-dynamic';
 
 const STEPS = [
   {
@@ -14,7 +20,7 @@ const STEPS = [
   {
     n: '3',
     title: '9 deterministic checks run',
-    body: 'Tests, CI, README, license, .gitignore, dependency health, TODO density, hygiene, recency.',
+    body: 'Tests, CI, README, license, .gitignore, dependency health, TODO density, repo hygiene, recency.',
   },
   {
     n: '4',
@@ -23,7 +29,29 @@ const STEPS = [
   },
 ] as const;
 
-export default function Home() {
+export default async function Home() {
+  await ensureSchema();
+  let recent: Array<{ slug: string; owner: string; name: string; letter: GradeLetter }> = [];
+  try {
+    const rows = await listRecentDone(5);
+    recent = rows.map((row) => {
+      let letter: GradeLetter = 'F';
+      try {
+        const grades = JSON.parse(row.grades ?? '{}') as Partial<ReportCard>;
+        if (grades.overall && /^[A-F]$/.test(grades.overall.letter ?? '')) {
+          letter = grades.overall.letter as GradeLetter;
+        }
+      } catch {
+        // keep fallback letter
+      }
+      return { slug: row.slug ?? '', owner: row.owner, name: row.name, letter };
+    });
+    recent = recent.filter((r) => r.slug !== '');
+  } catch {
+    // Landing must render even if the DB hiccups.
+    recent = [];
+  }
+
   return (
     <div className="flex flex-col gap-16 pb-10">
       <section className="flex flex-col items-center gap-6 pt-10 text-center">
@@ -38,6 +66,28 @@ export default function Home() {
           <ReviewForm />
         </div>
       </section>
+
+      {recent.length > 0 ? (
+        <section aria-label="Recent public reviews" className="flex flex-col gap-4">
+          <h2 className="text-sm font-semibold uppercase tracking-widest text-slate-400">Recent public reviews</h2>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {recent.map((r) => (
+              <a
+                key={r.slug}
+                href={`/r/${r.slug}`}
+                className="vc-card flex items-center justify-between px-4 py-3 text-sm hover:border-sky-400/50"
+              >
+                <span className="truncate text-slate-200">
+                  {r.owner}/{r.name}
+                </span>
+                <span className="ml-3 text-lg font-bold" style={{ color: LETTER_COLORS[r.letter] }}>
+                  {r.letter}
+                </span>
+              </a>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       <section aria-label="How grading works" className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {STEPS.map((s) => (
