@@ -41,6 +41,18 @@ const REJECT: Array<[string, string]> = [
   ['https://github.com/o/r#frag', 'invalid_url'],
   ['https://github.com/o/r/tree/main', 'invalid_url'],
   ['https://github.com/o/r/issues/1', 'invalid_url'],
+  // ——— extended matrix (security review 2026-12, attack #2) ———
+  ['https://xn--gthub-bva.com/o/r', 'unsupported_host'], // punycode lookalike
+  ['https://gíthub.com/o/r', 'unsupported_host'], // unicode lookalike host
+  ['https://github.com\\evil.com/o/r', 'invalid_url'], // backslash → extra path segments
+  ['https://github.com/o%2Fr', 'invalid_url'], // %2F in owner/repo
+  ['https://github.com/o%2e%2e/r', 'invalid_url'], // percent-encoded dot-dot
+  ['https://github.com/o/r%2e%2e', 'invalid_url'], // percent-encoded dot-dot (repo)
+  ['https://github.com@evil.com/o/r', 'unsupported_host'], // at-sign host confusion
+  ['https://github.com%2Fevil.com/o/r', 'unsupported_host'], // encoded char in host → parser rejects, retry misparses
+  ['https://github.com/\0evil/r', 'invalid_url'], // NUL byte in path
+  ['https://github.com/a b/r', 'invalid_url'], // space in owner
+  ['https://GitHub.COM.evil.io/o/r', 'unsupported_host'], // case+suffix combo
   ['https://github.com/o/r/pulls', 'invalid_url'],
   ['https://github.com/../o', 'invalid_url'],
   ['https://github.com/o%2e%2e/r', 'invalid_url'],
@@ -83,5 +95,22 @@ describe('parseRepoUrl — security.md §2 matrix', () => {
   it('canonicalizes the URL', () => {
     const result = parseRepoUrl('github.com/vercel/next.js');
     expect(result.ok && result.canonicalUrl).toBe('https://github.com/vercel/next.js');
+  });
+
+  // Normalizations that are benign-by-construction: they can only ever
+  // resolve to github.com itself with a charset-checked owner/name (security
+  // review 2026-12 attack #2 — documented, fail-safe by the host allowlist).
+  it('normalizes benign shapes to a safe github.com owner/name', () => {
+    const defaultPort = parseRepoUrl('https://github.com:443/o/r');
+    expect(defaultPort).toMatchObject({ ok: true, owner: 'o', name: 'r' }); // :443 stripped (same origin)
+    const protoRelative = parseRepoUrl('//github.com/o/r');
+    expect(protoRelative).toMatchObject({ ok: true, owner: 'o', name: 'r' }); // https:// prepended
+    const crlf = parseRepoUrl('https://github.com/o\r\n/r');
+    expect(crlf).toMatchObject({ ok: true, owner: 'o', name: 'r' }); // WHATWG strips CR/LF
+    // Dot-dot paths are resolved by the URL parser into a legal 2-segment
+    // path — still host-allowlisted and charset-checked, so GitHub's 404 →
+    // the same generic error (no oracle).
+    const dotdot = parseRepoUrl('https://github.com/../etc/passwd');
+    expect(dotdot).toMatchObject({ ok: true, owner: 'etc', name: 'passwd' });
   });
 });
