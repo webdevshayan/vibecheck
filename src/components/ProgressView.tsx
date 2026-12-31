@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { getReviewStatus } from '@/app/actions';
-import { errorCopy, REVIEW_ROW_ERRORS } from '@/lib/errors';
+import { rowErrorCopy, REVIEW_ROW_ERRORS, type ReviewRowError } from '@/lib/errors';
 
 const STAGES = ['validating', 'fetching', 'analyzing', 'summarizing'] as const;
 type Stage = (typeof STAGES)[number];
@@ -93,11 +93,11 @@ export function ProgressView({ id, initialStatus }: { id: number; initialStatus:
 }
 
 export function ReviewFailure({ error }: { error: string | null }) {
-  const code = safeRowError(error ?? 'internal');
+  const code = safeRowError(error ?? 'internal') as ReviewRowError;
   return (
     <div className="flex flex-col gap-4">
       <p className="rounded-lg border border-red-400/30 bg-red-400/10 px-4 py-3 text-sm text-red-200" role="alert">
-        {errorCopy(code === 'github_404' ? 'repo_not_found' : code === 'tarball_too_large' ? 'repo_too_large' : code === 'decompression_bomb' ? 'repo_too_large' : code === 'github_quota' ? 'github_quota' : 'internal')}
+        {rowErrorCopy(code)}
       </p>
       <RetryButton />
     </div>

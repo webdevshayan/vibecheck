@@ -181,13 +181,28 @@ export async function getHeadSha(owner: string, name: string, ref: string): Prom
   return sha;
 }
 
-/** Hosts allowed on the tarball redirect chain (docs/security.md §3). */
-const TARBALL_REDIRECT_HOSTS = new Set(['github.com', 'www.github.com', 'api.github.com', 'codeload.github.com']);
+/**
+ * Hosts allowed on the tarball redirect chain (docs/security.md §3).
+ * `GH_REDIRECT_ALLOW_HOSTS` (comma-separated) may extend this — a server-env
+ * override for local/integration mocks; user input never reaches it.
+ */
+function tarballRedirectHosts(): Set<string> {
+  const hosts = new Set(['github.com', 'www.github.com', 'api.github.com', 'codeload.github.com']);
+  const extra = process.env.GH_REDIRECT_ALLOW_HOSTS ?? '';
+  for (const raw of extra.split(',')) {
+    const host = raw.trim().toLowerCase();
+    if (host) hosts.add(host);
+  }
+  return hosts;
+}
+
 const MAX_REDIRECTS = 3;
 
 export interface TarballResponse {
   body: ReadableStream<Uint8Array>;
   status: number;
+  contentType: string | null;
+  contentEncoding: string | null;
 }
 
 export async function getTarballStream(owner: string, name: string, ref: string): Promise<TarballResponse> {
@@ -195,6 +210,7 @@ export async function getTarballStream(owner: string, name: string, ref: string)
   if (!cfg.ghToken) throw new Error('github_token_missing');
   checkQuota();
 
+  const allowedHosts = tarballRedirectHosts();
   const base = cfg.ghApiBase.replace(/\/+$/, '');
   let url = `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/tarball/${encodeURIComponent(ref)}`;
 
@@ -206,7 +222,9 @@ export async function getTarballStream(owner: string, name: string, ref: string)
     let response: Response;
     try {
       response = await fetch(url, {
-        headers: githubHeaders(cfg.ghToken),
+        // identity: the payload is already a gzip FILE — never ask for a
+        // transport encoding on top, so the body shape stays unambiguous.
+        headers: { ...githubHeaders(cfg.ghToken), 'Accept-Encoding': 'identity' },
         redirect: 'manual',
         signal: controller.signal,
       });
@@ -222,7 +240,7 @@ export async function getTarballStream(owner: string, name: string, ref: string)
       await response.body?.cancel();
       if (!location) throw new Error('tarball_redirect_missing');
       const next = new URL(location, url);
-      if (!TARBALL_REDIRECT_HOSTS.has(next.hostname)) throw new Error('tarball_redirect_forbidden');
+      if (!allowedHosts.has(next.hostname)) throw new Error('tarball_redirect_forbidden');
       url = next.toString();
       continue;
     }
@@ -233,7 +251,12 @@ export async function getTarballStream(owner: string, name: string, ref: string)
     if (response.status !== 200 || !response.body) {
       throw new Error(`tarball_status_${response.status}`);
     }
-    return { body: response.body, status: response.status };
+    return {
+      body: response.body,
+      status: response.status,
+      contentType: response.headers.get('content-type'),
+      contentEncoding: response.headers.get('content-encoding'),
+    };
   }
   throw new Error('tarball_redirect_loop');
 }

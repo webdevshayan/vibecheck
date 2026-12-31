@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { Readable } from 'node:stream';
-import { extractTarball, isPathSafe, DecompressionBombError } from '../../src/lib/github/tarball';
+import { extractTarball, isPathSafe, DecompressionBombError, CorruptTarballError, detectCompression } from '../../src/lib/github/tarball';
 import { TarballTooLargeError } from '../../src/lib/github/client';
-import { buildTarGz } from '../helpers/fixtures';
+import { buildTar, buildTarGz, chunkedBodyStream } from '../helpers/fixtures';
 
 function streamFrom(buffer: Buffer): ReadableStream<Uint8Array> {
   return Readable.toWeb(Readable.from([buffer])) as ReadableStream<Uint8Array>;
@@ -83,6 +83,68 @@ describe('extractTarball', () => {
     await expect(
       extractTarball(streamFrom(tarball), { ...DEFAULTS, maxFiles: 10 }),
     ).rejects.toBeInstanceOf(TarballTooLargeError);
+  });
+
+  it('extracts a multi-chunk gzip body (the real network shape — chunks split a fixed gzip stream)', async () => {
+    const tarball = buildTarGz([
+      { path: 'README.md', data: '# multi\n' },
+      { path: 'src/index.ts', data: 'export const x = 1;\n' },
+      { path: 'lib/deep/nested/file.json', data: '{"ok":true}' },
+    ]);
+    // ~3KB chunks → several chunks; single-buffer bodies masked a streaming bug.
+    const { tree, fileCount } = await extractTarball(chunkedBodyStream(tarball, 3000), DEFAULTS);
+    expect(fileCount).toBe(3);
+    expect(tree['README.md']?.text).toContain('# multi');
+    expect(tree['lib/deep/nested/file.json']?.text).toContain('"ok":true');
+  });
+
+  it('handles a PLAIN tar body (no gzip) via magic-byte sniffing', async () => {
+    const rawTar = buildTar([{ path: 'plain.md', data: '# no compression' }]);
+    const { tree, fileCount } = await extractTarball(streamFrom(rawTar), DEFAULTS);
+    expect(fileCount).toBe(1);
+    expect(tree['plain.md']?.text).toBe('# no compression');
+  });
+
+  it('handles a plain-tar body that arrives with transport Content-Encoding: gzip (undici already stripped it)', async () => {
+    const rawTar = buildTar([{ path: 'stripped.md', data: '# transport-stripped' }]);
+    const { tree } = await extractTarball(streamFrom(rawTar), { ...DEFAULTS, contentEncoding: 'gzip' });
+    expect(tree['stripped.md']?.text).toBe('# transport-stripped');
+  });
+
+  it('handles a gzip body that also advertises Content-Encoding: gzip', async () => {
+    const tarball = buildTarGz([{ path: 'double.md', data: '# both layers' }]);
+    const { tree } = await extractTarball(streamFrom(tarball), { ...DEFAULTS, contentEncoding: 'gzip' });
+    expect(tree['double.md']?.text).toBe('# both layers');
+  });
+
+  it('maps corrupt gzip to CorruptTarballError (Z_DATA_ERROR → tarball_corrupt)', async () => {
+    const tarball = buildTarGz([{ path: 'a.md', data: 'x'.repeat(4096) }, { path: 'b.md', data: 'y'.repeat(4096) }]);
+    // Corrupt bytes deep in the deflate stream (past the header, before the tail).
+    const corrupted = Buffer.from(tarball);
+    const mid = corrupted.length >> 1;
+    corrupted[mid] = (corrupted[mid] ?? 0) ^ 0xff;
+    corrupted[mid + 7] = (corrupted[mid + 7] ?? 0) ^ 0x55;
+    await expect(extractTarball(streamFrom(corrupted), DEFAULTS)).rejects.toBeInstanceOf(CorruptTarballError);
+  });
+
+  it('detects compression by magic bytes (detectCompression unit)', () => {
+    const gzip = new Uint8Array([0x1f, 0x8b, 0x08, 0x00]);
+    const tar = new Uint8Array(512);
+    tar.set(Buffer.from('ustar', 'latin1'), 257);
+    const other = new Uint8Array(512).fill(0x41);
+    expect(detectCompression(gzip, 4, null)).toBe('gzip');
+    expect(detectCompression(tar, 512, null)).toBe('plain');
+    expect(detectCompression(tar, 512, 'gzip')).toBe('plain'); // ustar beats the header hint
+    expect(detectCompression(other, 512, 'gzip')).toBe('gzip'); // hint as last resort
+    expect(detectCompression(other, 512, null)).toBe('plain'); // garbage → tar parser → corrupt
+    expect(detectCompression(new Uint8Array([0x1f]), 1, null)).toBe('plain');
+  });
+
+  it('handles a gzip body smaller than the sniff window', async () => {
+    const tarball = buildTarGz([{ path: 'tiny.md', data: '# tiny' }]);
+    expect(tarball.length).toBeLessThan(512);
+    const { tree } = await extractTarball(streamFrom(tarball), DEFAULTS);
+    expect(tree['tiny.md']?.text).toBe('# tiny');
   });
 
   it('is deterministic: same input → same tree JSON', async () => {

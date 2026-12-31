@@ -1,13 +1,21 @@
-import { createGunzip } from 'node:zlib';
+import { createGunzip, type Gunzip } from 'node:zlib';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { RepoTree, TreeEntry } from '../checks/types';
 import { TarballTooLargeError } from './client';
 
 /**
- * lib/github/tarball.ts — stream → compressed cap → gunzip (decompression
- * ceiling) → tar parsed incrementally (docs/security.md §3).
+ * lib/github/tarball.ts — stream → compressed cap → sniff → optional gunzip
+ * (decompression ceiling) → tar parsed incrementally (docs/security.md §3).
  *
+ * - The response body is sniffed by MAGIC BYTES, not by assumption: a real
+ *   GitHub tarball body is a gzip FILE (0x1f 0x8b) with no transport
+ *   Content-Encoding, but a transport-encoded hop (fetch/undici may have
+ *   already stripped it) leaves plain tar ('ustar' at offset 257). Both shapes
+ *   are supported; Content-Encoding is only a last-resort hint.
+ * - The source is piped into gunzip EXACTLY ONCE (via pipeline(), which also
+ *   forwards errors): attaching both pipe() and pipeline() writes every chunk
+ *   twice and corrupts the deflate stream mid-flight (Z_DATA_ERROR).
  * - Tar-slip entries (absolute paths or `..` segments) are dropped.
  * - Symlinks are never followed (their payload is skipped entirely).
  * - Text is decoded only for text-allowlisted extensions ≤512KB.
@@ -40,6 +48,8 @@ export interface ExtractOptions {
   deadlineMs?: number;
   /** Called the moment the deadline fires so the caller can abort the stream. */
   onDeadline?: () => void;
+  /** Content-Encoding of the response, used only as a last-resort sniff hint. */
+  contentEncoding?: string | null;
 }
 
 export interface ExtractedTree {
@@ -53,6 +63,13 @@ export class DecompressionBombError extends Error {
   constructor() {
     super('decompression_ceiling_exceeded');
     this.name = 'DecompressionBombError';
+  }
+}
+
+export class CorruptTarballError extends Error {
+  constructor() {
+    super('tarball_corrupt');
+    this.name = 'CorruptTarballError';
   }
 }
 
@@ -254,6 +271,32 @@ async function* tarEntries(reader: ByteReader, maxFiles: number): AsyncGenerator
   }
 }
 
+const SNIFF_BYTES = 512;
+
+function isZlibError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = (err as { code?: unknown }).code;
+  return typeof code === 'string' && code.startsWith('Z_');
+}
+
+/**
+ * Magic-byte compression detection: never trust the framing blindly.
+ * - 0x1f 0x8b       → gzip stream (gunzip)
+ * - 'ustar' @257    → already-plain tar (skip gunzip — transport encoding was
+ *                     already stripped by fetch/undici, or served uncompressed)
+ * - otherwise       → Content-Encoding hint (gzip) decides; garbage falls out
+ *                     as a corrupt tarball either way.
+ */
+export function detectCompression(sniff: Uint8Array, len: number, contentEncoding?: string | null): 'gzip' | 'plain' {
+  if (len >= 2 && sniff[0] === 0x1f && sniff[1] === 0x8b) return 'gzip';
+  if (len >= 263) {
+    const magic = Buffer.from(sniff.subarray(257, 263)).toString('latin1');
+    if (magic.startsWith('ustar')) return 'plain';
+  }
+  if (contentEncoding && /gzip/i.test(contentEncoding)) return 'gzip';
+  return 'plain';
+}
+
 export async function extractTarball(body: ReadableStream<Uint8Array>, opts: ExtractOptions): Promise<ExtractedTree> {
   const deadline = Date.now() + (opts.deadlineMs ?? 30_000);
   const tree: RepoTree = {};
@@ -275,13 +318,77 @@ export async function extractTarball(body: ReadableStream<Uint8Array>, opts: Ext
     },
   });
 
-  const nodeSource = Readable.fromWeb(body.pipeThrough(capTransform) as Parameters<typeof Readable.fromWeb>[0]);
-  const gunzip = createGunzip();
-  const decompressed = nodeSource.pipe(gunzip);
-  // pipe() does not forward errors — ensure the pipeline rejects/destroys so
-  // the async iterator surfaces cap violations instead of hanging forever.
-  const pipePromise = pipeline(nodeSource, gunzip);
-  pipePromise.catch(() => undefined);
+  // Sniff the first bytes through the capped stream (cap + deadline still apply).
+  const cappedReader = body.pipeThrough(capTransform).getReader();
+  const sniff = new Uint8Array(SNIFF_BYTES);
+  let sniffLen = 0;
+  let leftover: Uint8Array | undefined;
+  while (sniffLen < SNIFF_BYTES) {
+    let chunk: Uint8Array;
+    let done: boolean;
+    try {
+      const result = await cappedReader.read();
+      chunk = result.value as Uint8Array;
+      done = result.done;
+    } catch (err) {
+      opts.onDeadline?.();
+      throw err;
+    }
+    if (done) break;
+    if (Date.now() > deadline) {
+      opts.onDeadline?.();
+      throw new Error('tarball_timeout');
+    }
+    const take = Math.min(chunk.length, SNIFF_BYTES - sniffLen);
+    sniff.set(chunk.subarray(0, take), sniffLen);
+    sniffLen += take;
+    if (chunk.length > take) {
+      leftover = chunk.slice(take);
+      break;
+    }
+  }
+  const kind = detectCompression(sniff, sniffLen, opts.contentEncoding);
+
+  // Reconstitute the full stream downstream of the sniff: the sniffed bytes
+  // themselves (the gzip header lives here!), then the chunk remainder, then
+  // the rest — a peek must replay everything it consumed.
+  let sniffedBytes: Uint8Array | undefined = sniff.slice(0, sniffLen);
+  const rest = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (sniffedBytes !== undefined) {
+        controller.enqueue(sniffedBytes);
+        sniffedBytes = undefined;
+        return;
+      }
+      if (leftover !== undefined) {
+        controller.enqueue(leftover);
+        leftover = undefined;
+        return;
+      }
+      try {
+        const { value, done } = await cappedReader.read();
+        if (done) controller.close();
+        else controller.enqueue(value as Uint8Array);
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+    cancel(reason) {
+      void cappedReader.cancel(reason).catch(() => undefined);
+    },
+  });
+
+  const nodeSource = Readable.fromWeb(rest as Parameters<typeof Readable.fromWeb>[0]);
+  let gunzip: Gunzip | null = null;
+  let decompressed: AsyncIterable<Uint8Array> = nodeSource;
+  if (kind === 'gzip') {
+    gunzip = createGunzip();
+    decompressed = gunzip;
+    // SINGLE pipe, driven by pipeline(): forwards errors and destroys streams.
+    // (pipe() + pipeline() together double-write chunks → Z_DATA_ERROR.)
+    const pipePromise = pipeline(nodeSource, gunzip);
+    pipePromise.catch(() => undefined);
+  }
 
   try {
     const iter = decompressed[Symbol.asyncIterator]();
@@ -319,8 +426,13 @@ export async function extractTarball(body: ReadableStream<Uint8Array>, opts: Ext
       }
       tree[relPath] = treeEntry;
     }
+  } catch (err) {
+    if (isZlibError(err) || (err instanceof Error && err.message === 'tar_corrupt')) {
+      throw new CorruptTarballError();
+    }
+    throw err;
   } finally {
-    gunzip.destroy();
+    gunzip?.destroy();
     nodeSource.destroy();
     body.cancel().catch(() => undefined);
   }

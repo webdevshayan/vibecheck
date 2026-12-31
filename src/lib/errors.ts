@@ -17,6 +17,7 @@ export type ReviewErrorCode = (typeof REVIEW_ERROR_CODES)[number];
 
 export const REVIEW_ROW_ERRORS = [
   'tarball_too_large',
+  'tarball_corrupt',
   'decompression_bomb',
   'llm_unavailable',
   'github_404',
@@ -46,5 +47,29 @@ export function errorCopy(code: ReviewErrorCode, detail?: string): string {
       return 'GitHub rate limit reached — try again later.';
     case 'internal':
       return 'Something went wrong on our side. Please try again.';
+  }
+}
+
+/** Fixed user-visible copy for row error strings (the closed REVIEW_ROW_ERRORS set). */
+export function rowErrorCopy(code: ReviewRowError): string {
+  switch (code) {
+    case 'github_404':
+      return errorCopy('repo_not_found');
+    case 'tarball_too_large':
+    case 'decompression_bomb':
+      return errorCopy('repo_too_large');
+    case 'tarball_corrupt':
+      return 'The repository archive could not be read. Please try again.';
+    case 'stage_timeout':
+    case 'stale_timeout':
+      return 'The review took too long and was stopped. Please try again.';
+    case 'llm_unavailable':
+      return errorCopy('internal');
+    case 'rate_limited':
+      return errorCopy('rate_limited');
+    case 'github_quota':
+      return errorCopy('github_quota');
+    case 'internal':
+      return errorCopy('internal');
   }
 }

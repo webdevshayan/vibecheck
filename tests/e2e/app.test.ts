@@ -5,6 +5,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
+import { chunkedBodyStream } from '../helpers/fixtures';
+import { Readable } from 'node:stream';
 import { createClient } from '@libsql/client';
 
 /**
@@ -106,11 +108,24 @@ function buildMiniTarGz(owner: string, name: string): Buffer {
   return gzipSync(Buffer.concat(chunks), { level: 1 });
 }
 
-function jsonHandler(server: Server, handler: (req: { url?: string; method?: string }) => { status: number; body?: Buffer; headers?: Record<string, string> }): void {
+interface MockResponse {
+  status: number;
+  body?: Buffer | ReadableStream<Uint8Array>;
+  headers?: Record<string, string>;
+}
+
+function jsonHandler(server: Server, handler: (req: { url?: string; method?: string }) => MockResponse): void {
   server.on('request', (req, res) => {
     const result = handler(req);
     res.writeHead(result.status, result.headers ?? {});
-    res.end(result.body ?? '');
+    if (result.body === undefined) {
+      res.end();
+    } else if (Buffer.isBuffer(result.body)) {
+      res.end(result.body);
+    } else {
+      // Stream bodies flow exactly like real network responses (many chunks).
+      Readable.fromWeb(result.body as Parameters<typeof Readable.fromWeb>[0]).pipe(res);
+    }
   });
 }
 
@@ -134,10 +149,11 @@ beforeAll(async () => {
   // --- mock GitHub API server ---
   const gh = createServer();
   ghServer = gh;
-  jsonHandler(gh, (req) => {
+  jsonHandler(gh, (req): MockResponse => {
     const url = req.url ?? '';
     // Serve ANY owner/repo so the rate-limit E2E can submit distinct repos.
-    const repoMatch = /^\/repos\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)/.exec(url);
+    // Handles both the API path and the codeload redirect target.
+    const repoMatch = /^(?:\/repos|\/codeload)\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)/.exec(url);
     if (!repoMatch) return { status: 404, body: Buffer.from('{}') };
     const owner = repoMatch[1] ?? 'unknown';
     const name = repoMatch[2] ?? 'unknown';
@@ -147,8 +163,20 @@ beforeAll(async () => {
     }
     if (url.includes('/tarball/')) {
       if (flakyTarballFails) return { status: 500, body: Buffer.from('boom') };
+      // The REAL GitHub shape: 302 → CDN-ish host → gzip FILE body streamed in
+      // many chunks, no transport Content-Encoding.
+      return {
+        status: 302,
+        headers: { location: `http://127.0.0.1:${ghPort}/codeload/${owner}/${name}/legacy.tar.gz/refs/heads/main` },
+      };
+    }
+    if (url.startsWith('/codeload/')) {
       const tar = owner === OWNER && name === NAME ? buildTarGzE2E() : buildMiniTarGz(owner, name);
-      return { status: 200, body: tar, headers: { 'content-type': 'application/x-gzip' } };
+      return {
+        status: 200,
+        body: chunkedBodyStream(tar),
+        headers: { 'content-type': 'application/x-gzip', 'content-length': String(tar.length) },
+      };
     }
     return {
       status: 200,
@@ -207,6 +235,7 @@ beforeAll(async () => {
         DATABASE_URL: `file:${dbPath}`,
         GH_TOKEN: 'e2e-token',
         GH_API_BASE: `http://127.0.0.1:${ghPort}`,
+        GH_REDIRECT_ALLOW_HOSTS: '127.0.0.1', // test-infra only: allow the mock's local redirect hop
         LLM_BASE_URL: `http://127.0.0.1:${llmPort}/v1`,
         LLM_API_KEY: 'e2e-key',
         LLM_MODEL: 'e2e-model',
