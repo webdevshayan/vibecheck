@@ -1,0 +1,357 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createServer, type Server } from 'node:http';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
+import { createClient } from '@libsql/client';
+
+/**
+ * Integration E2E (release-plan v0.3 / orchestrator contract #8):
+ * boot the real Next app (next build + next start), point it at LOCAL mock
+ * GitHub + LLM servers (fully offline), submit a pinned small public repo
+ * fixture through the real server-action wire protocol, and assert grades,
+ * hotspots, the share page, the slug, and the OG route.
+ */
+
+const REPO_ROOT = join(import.meta.dirname, '..', '..');
+let workDir: string;
+let appProcess: ChildProcess | null = null;
+let ghServer: Server | null = null;
+let llmServer: Server | null = null;
+let appPort = 0;
+let ghPort = 0;
+let llmPort = 0;
+let dbPath = '';
+
+const OWNER = 'fixture';
+const NAME = 'good-repo';
+const SHA = 'e2e'.padEnd(40, '0');
+
+const REPO_FILES: Record<string, string> = {
+  'package.json': JSON.stringify({
+    name: 'good-repo',
+    version: '1.0.0',
+    scripts: { test: 'vitest run' },
+    devDependencies: { vitest: '1.6.0' },
+    dependencies: { zod: '3.23.8', express: '4.19.2' },
+  }),
+  'package-lock.json': '{"lockfileVersion":3}',
+  '.gitignore': 'node_modules/\n.env\n.env.*\ndist/\n',
+  '.github/workflows/ci.yml': 'name: ci\non: [push]\njobs:\n  test:\n    steps:\n      - run: npm test\n',
+  'LICENSE': 'MIT License\n\nCopyright (c) 2026\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software.\n',
+  'README.md': `# good-repo\n\n![ci](https://img.shields.io/badge/ci-passing-green)\n![license](https://img.shields.io/badge/license-MIT-blue)\n![tests](https://img.shields.io/badge/tests-green)\n\nA pinned fixture repository used by the VibeCheck integration test.\n\n## Install\n\n\`\`\`bash\nnpm install good-repo\n\`\`\`\n\n## Usage\n\n\`\`\`js\nimport { hello } from 'good-repo';\n\`\`\`\n\n## API\n\nOne function.\n\n## Contributing\n\nPRs welcome.\n\n## License\n\nMIT.\n\n## Notes\n\nThis repository exists only as a grading fixture. It is small and pinned so\nthe integration suite is deterministic and fully offline.\n`,
+  'src/index.ts': '// TODO: polish\nexport function hello(): string {\n  return "hello";\n}\n',
+  'tests/index.test.ts': 'import { test } from "vitest";\ntest("t", () => {});\n',
+};
+
+const LLM_SUMMARY = {
+  blurb: 'A tidy fixture repo: solid license, CI and tests; minor TODO debt.',
+  hotspots: [
+    { file: 'src/index.ts', line: 1, message: 'TODO debt in the core module', fix: 'ticket the outstanding work' },
+  ],
+  strengths: ['License is MIT', 'CI runs tests on push'],
+};
+
+function buildTarGzE2E(): Buffer {
+  const chunks: Buffer[] = [];
+  for (const [path, data] of Object.entries(REPO_FILES)) {
+    const buf = Buffer.from(data, 'utf8');
+    const block = Buffer.alloc(512, 0);
+    block.write(`${OWNER}-${NAME}-${SHA.slice(0, 7)}/${path}`.slice(0, 100), 0, 100, 'utf8');
+    block.write('0000644\0', 100, 8, 'utf8');
+    block.write(buf.length.toString(8).padStart(11, '0') + '\0', 124, 12, 'utf8');
+    block.write('        ', 148, 8, 'utf8');
+    block.write('0', 156, 1, 'utf8');
+    block.write('ustar\0', 257, 6, 'utf8');
+    block.write('00', 263, 2, 'utf8');
+    let checksum = 0;
+    for (let i = 0; i < 512; i++) checksum += block[i] ?? 0;
+    block.write(checksum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'utf8');
+    chunks.push(block);
+    chunks.push(buf);
+    const rem = buf.length % 512;
+    if (rem !== 0) chunks.push(Buffer.alloc(512 - rem));
+  }
+  chunks.push(Buffer.alloc(1024));
+  return gzipSync(Buffer.concat(chunks), { level: 1 });
+}
+
+function jsonHandler(server: Server, handler: (req: { url?: string; method?: string }) => { status: number; body?: Buffer; headers?: Record<string, string> }): void {
+  server.on('request', (req, res) => {
+    const result = handler(req);
+    res.writeHead(result.status, result.headers ?? {});
+    res.end(result.body ?? '');
+  });
+}
+
+async function waitFor(fn: () => Promise<boolean>, timeoutMs: number, what: string): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      if (await fn()) return;
+    } catch {
+      /* retry */
+    }
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  throw new Error(`timeout waiting for ${what}`);
+}
+
+beforeAll(async () => {
+  workDir = mkdtempSync(join(tmpdir(), 'vibecheck-e2e-'));
+  dbPath = join(workDir, 'e2e.db');
+
+  // --- mock GitHub API server ---
+  const gh = createServer();
+  ghServer = gh;
+  jsonHandler(gh, (req) => {
+    const url = req.url ?? '';
+    if (url.startsWith(`/repos/${OWNER}/${NAME}/commits/`)) {
+      return { status: 200, body: Buffer.from(JSON.stringify([{ sha: SHA }])) };
+    }
+    if (url.startsWith(`/repos/${OWNER}/${NAME}/tarball/`)) {
+      const tar = buildTarGzE2E();
+      return { status: 200, body: tar, headers: { 'content-type': 'application/x-gzip' } };
+    }
+    if (url.startsWith(`/repos/${OWNER}/${NAME}`)) {
+      return {
+        status: 200,
+        body: Buffer.from(
+          JSON.stringify({
+            full_name: `${OWNER}/${NAME}`,
+            default_branch: 'main',
+            pushed_at: new Date(Date.now() - 3 * 86_400_000).toISOString(),
+            created_at: '2025-01-01T00:00:00Z',
+            language: 'TypeScript',
+            stargazers_count: 7,
+            size: 120,
+            archived: false,
+            private: false,
+            license: { spdx_id: 'MIT' },
+          }),
+        ),
+      };
+    }
+    return { status: 404, body: Buffer.from('{}') };
+  });
+  await new Promise<void>((resolve) => gh.listen(0, '127.0.0.1', resolve));
+  ghPort = (gh.address() as { port: number }).port;
+
+  // --- mock LLM server (OpenAI-compatible) ---
+  const llm = createServer();
+  llmServer = llm;
+  jsonHandler(llm, (req) => {
+    if ((req.url ?? '').includes('/chat/completions')) {
+      return {
+        status: 200,
+        body: Buffer.from(JSON.stringify({ choices: [{ message: { content: JSON.stringify(LLM_SUMMARY) } }] })),
+      };
+    }
+    return { status: 404, body: Buffer.from('{}') };
+  });
+  await new Promise<void>((resolve) => llm.listen(0, '127.0.0.1', resolve));
+  llmPort = (llm.address() as { port: number }).port;
+
+  // --- build (if CI didn't already) and boot the app ---
+  if (!existsSync(join(REPO_ROOT, '.next', 'BUILD_ID'))) {
+    await new Promise<void>((resolve, reject) => {
+      const build = spawn('npx', ['next', 'build'], { cwd: REPO_ROOT, stdio: 'inherit', env: { ...process.env, NEXT_TELEMETRY_DISABLED: '1' } });
+      build.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`next build exited ${code}`))));
+    });
+  }
+
+  appPort = 4300 + Math.floor(Math.random() * 200);
+  appProcess = spawn(
+    'npx',
+    ['next', 'start', '-p', String(appPort), '-H', '127.0.0.1'],
+    {
+      cwd: REPO_ROOT,
+      stdio: 'pipe',
+      env: {
+        ...process.env,
+        NODE_ENV: 'production',
+        DATABASE_URL: `file:${dbPath}`,
+        GH_TOKEN: 'e2e-token',
+        GH_API_BASE: `http://127.0.0.1:${ghPort}`,
+        LLM_BASE_URL: `http://127.0.0.1:${llmPort}/v1`,
+        LLM_API_KEY: 'e2e-key',
+        LLM_MODEL: 'e2e-model',
+        RATE_LIMIT_SALT: 'e2e-salt',
+        RATE_LIMIT_PER_HOUR: '10',
+        NEXT_TELEMETRY_DISABLED: '1',
+      },
+    },
+  );
+  appProcess.stdout?.on('data', () => undefined);
+  appProcess.stderr?.on('data', (d: Buffer) => process.stderr.write(`[next] ${d}`));
+
+  await waitFor(async () => {
+    const res = await fetch(`http://127.0.0.1:${appPort}/api/health`);
+    return res.ok;
+  }, 60_000, 'next server readiness');
+}, 240_000);
+
+afterAll(async () => {
+  appProcess?.kill('SIGTERM');
+  ghServer?.close();
+  llmServer?.close();
+  await new Promise((r) => setTimeout(r, 300));
+  rmSync(workDir, { recursive: true, force: true });
+});
+
+/** Extract the server action id for `submitReview` from the built manifest. */
+function findActionId(): string {
+  const manifest = JSON.parse(readFileSync(join(REPO_ROOT, '.next', 'server', 'server-reference-manifest.json'), 'utf8')) as {
+    node?: Record<string, { exportedName?: string }>;
+  };
+  for (const [id, info] of Object.entries(manifest.node ?? {})) {
+    if (info.exportedName === 'submitReview') return id;
+  }
+  throw new Error('submitReview action id not found in server-reference-manifest.json');
+}
+
+async function submitViaServerAction(repoUrl: string): Promise<void> {
+  const actionId = findActionId();
+  const form = new FormData();
+  form.set(`$ACTION_ID_${actionId}`, '');
+  form.set('url', repoUrl);
+  const res = await fetch(`http://127.0.0.1:${appPort}/`, {
+    method: 'POST',
+    body: form,
+    headers: { Origin: `http://127.0.0.1:${appPort}` },
+    redirect: 'manual',
+  });
+  await res.arrayBuffer().catch(() => undefined);
+  if (res.status >= 500) throw new Error(`action POST failed with ${res.status}`);
+}
+
+function dbClient() {
+  return createClient({ url: `file:${dbPath}` });
+}
+
+async function pollDoneReview(timeoutMs = 45_000): Promise<{ id: number; slug: string; grades: string; findings: string; llm_summary: string | null }> {
+  const client = dbClient();
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const result = await client.execute('SELECT id, slug, grades, findings, llm_summary, status FROM reviews ORDER BY id DESC LIMIT 1');
+    const row = result.rows[0];
+    if (row && row.status === 'done') {
+      return {
+        id: Number(row.id),
+        slug: String(row.slug),
+        grades: String(row.grades),
+        findings: String(row.findings),
+        llm_summary: row.llm_summary === null ? null : String(row.llm_summary),
+      };
+    }
+    if (row && row.status === 'failed') {
+      throw new Error(`review failed with error: ${String(row.error)}`);
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error('review did not complete in time');
+}
+
+describe('VibeCheck E2E — booted app with mocked GitHub + LLM', () => {
+  it('landing page renders the input form', async () => {
+    const res = await fetch(`http://127.0.0.1:${appPort}/`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('Grade it');
+    expect(html).toContain('github.com/owner/repo');
+  });
+
+  it('submitting the pinned fixture repo runs the full pipeline to done', async () => {
+    await submitViaServerAction(`https://github.com/${OWNER}/${NAME}`);
+    const review = await pollDoneReview();
+    expect(review.slug).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    const grades = JSON.parse(review.grades) as { overall: { letter: string; score: number } };
+    expect(grades.overall.letter).toMatch(/^[A-F]$/);
+    expect(grades.overall.score).toBeGreaterThan(0);
+  });
+
+  it('LLM summary was persisted and validated (blurb + hotspots on real tree paths)', async () => {
+    const review = await pollDoneReview(5000);
+    expect(review.llm_summary).not.toBeNull();
+    const summary = JSON.parse(review.llm_summary ?? '{}') as { blurb?: string; hotspots?: Array<{ file: string }> };
+    expect(summary.blurb).toContain('fixture repo');
+    const findings = JSON.parse(review.findings) as Array<{ id: string }>;
+    const treePaths = Object.keys(REPO_FILES);
+    for (const h of summary.hotspots ?? []) {
+      expect(treePaths).toContain(h.file); // property: hotspot file ∈ tree paths
+    }
+    expect(findings).toHaveLength(9);
+  });
+
+  it('/r/{slug} renders the report card with grades, hot spots and strengths', async () => {
+    const review = await pollDoneReview(5000);
+    const res = await fetch(`http://127.0.0.1:${appPort}/r/${review.slug}`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain(`${OWNER}/${NAME}`);
+    expect(html).toContain('Hot spots');
+    expect(html).toContain('src/index.ts');
+    expect(html).toContain('ticket the outstanding work');
+    expect(html).toContain('License is MIT');
+    expect(html).toContain('All 9 checks');
+  });
+
+  it('/review/{id} redirects a done review to /r/{slug}', async () => {
+    const review = await pollDoneReview(5000);
+    const res = await fetch(`http://127.0.0.1:${appPort}/review/${review.id}`, { redirect: 'manual' });
+    expect([302, 303, 307, 308]).toContain(res.status);
+    expect(res.headers.get('location')).toBe(`/r/${review.slug}`);
+  });
+
+  it('generateMetadata emits OG/Twitter tags pointing at the OG route', async () => {
+    const review = await pollDoneReview(5000);
+    const res = await fetch(`http://127.0.0.1:${appPort}/r/${review.slug}`);
+    const html = await res.text();
+    const ogImage = /<meta[^>]+property="og:image"[^>]+content="([^"]+)"/.exec(html)?.[1];
+    expect(ogImage).toContain(`/r/${review.slug}/opengraph-image`);
+    const grades = JSON.parse(review.grades) as { overall: { letter: string } };
+    expect(ogImage).toContain(`o=${grades.overall.letter}`);
+  });
+
+  it('OG route returns a deterministic 1200x630 PNG', async () => {
+    const review = await pollDoneReview(5000);
+    const grades = JSON.parse(review.grades) as { overall: { letter: string } };
+    const url = `http://127.0.0.1:${appPort}/r/${review.slug}/opengraph-image?o=${grades.overall.letter}&s=ABCD`;
+    const res1 = await fetch(url);
+    expect(res1.status).toBe(200);
+    expect(res1.headers.get('content-type')).toBe('image/png');
+    expect(res1.headers.get('cache-control')).toContain('immutable');
+    const buf1 = Buffer.from(await res1.arrayBuffer());
+    expect(buf1.subarray(0, 4).toString('latin1')).toBe('\x89PNG');
+    // PNG IHDR: width/height at bytes 16-24
+    expect(buf1.readUInt32BE(16)).toBe(1200);
+    expect(buf1.readUInt32BE(20)).toBe(630);
+    const res2 = await fetch(url);
+    const buf2 = Buffer.from(await res2.arrayBuffer());
+    expect(buf2.equals(buf1)).toBe(true); // deterministic across two fetches
+  });
+
+  it('bare OG URL (no params) still renders a valid PNG', async () => {
+    const review = await pollDoneReview(5000);
+    const res = await fetch(`http://127.0.0.1:${appPort}/r/${review.slug}/opengraph-image`);
+    expect(res.status).toBe(200);
+    const buf = Buffer.from(await res.arrayBuffer());
+    expect(buf.subarray(0, 4).toString('latin1')).toBe('\x89PNG');
+  });
+
+  it('unknown slug 404s; invalid slug 404s', async () => {
+    const res1 = await fetch(`http://127.0.0.1:${appPort}/r/AAAAAAAAAAAAAAAAAAAAAA`);
+    expect(res1.status).toBe(404);
+    const res2 = await fetch(`http://127.0.0.1:${appPort}/r/short`);
+    expect(res2.status).toBe(404);
+  });
+
+  it('/api/health reports ok', async () => {
+    const res = await fetch(`http://127.0.0.1:${appPort}/api/health`);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(res.status).toBe(200);
+    expect(body['ok']).toBe(true);
+  });
+});
