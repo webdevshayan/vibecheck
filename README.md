@@ -35,6 +35,20 @@ Environment — all server-side only, never `NEXT_PUBLIC_*`:
 
 1. Tests presence (dirs, runner, file count) · 2. CI workflows · 3. README quality · 4. License · 5. .gitignore · 6. Dependency health (lockfile, pinning, bundled advisory list) · 7. TODO/FIXME density · 8. Largest files (repo hygiene) · 9. Commit recency. Graded A ≥90 / B ≥80 / C ≥70 / D ≥60 / E ≥50 / F <50 — full scoring rules in [docs/checks.md](docs/checks.md).
 
+## Development
+
+```bash
+npm run lint        # eslint (flat config, next/core-web-vitals)
+npm run typecheck   # tsc --noEmit (strict + noUncheckedIndexedAccess)
+npm test            # vitest: unit + integration E2E (offline; GitHub & LLM are mocked)
+npm run test:unit   # unit tests only
+npm run smoke       # hits /api/health + one review + one OG fetch against a deployed URL
+```
+
+Tests use **Vitest**: the engine is pure functions, so a Vite-native runner keeps
+unit suites fast and the E2E (which boots the built app against local mock
+GitHub/LLM servers) shares the same config. No network is required for any test.
+
 ## Docs
 
 | Doc | What's in it |
