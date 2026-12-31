@@ -2,7 +2,7 @@ import type { RepoMeta } from '../checks/types';
 import { runAllChecks } from '../checks';
 import { computeReportCard } from '../report-card/engine';
 import { getRepoMeta, getHeadSha, RepoAccessError, TarballTooLargeError } from '../github/client';
-import { extractTarball, DecompressionBombError, type ExtractedTree } from '../github/tarball';
+import { extractTarball, CorruptTarballError, DecompressionBombError, type ExtractedTree } from '../github/tarball';
 import { parseRepoUrl } from '../github/guard';
 import { getAppConfig } from '../config';
 import type { ReviewErrorCode } from '../errors';
@@ -149,6 +149,7 @@ export async function submitReviewPipeline(rawUrl: string): Promise<PipelineResu
     // Fresh pending row from a concurrent submission — coalesce on it.
     return { ok: true, id: row.id, slug: row.slug, cached: false, ctx: null };
   } catch (err) {
+    logPipelineError(`submit ${guard.owner}/${guard.name}`, err);
     if (err instanceof RepoAccessError) return { ok: false, code: 'repo_not_found' };
     if (err instanceof GithubTokenMissingError || (err instanceof Error && err.message === 'github_token_missing')) {
       return { ok: false, code: 'internal', detail: 'gh_token_missing' };
@@ -159,8 +160,15 @@ export async function submitReviewPipeline(rawUrl: string): Promise<PipelineResu
   }
 }
 
+/** Server-side observability only — never surfaced in client responses. */
+function logPipelineError(context: string, err: unknown): void {
+  const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  console.error(`[vibecheck] pipeline error (${context}): ${detail.slice(0, 300)}`);
+}
+
 function rowErrorFor(err: unknown): string {
   if (err instanceof StageTimeoutError) return 'stage_timeout';
+  if (err instanceof CorruptTarballError) return 'tarball_corrupt';
   if (err instanceof TarballTooLargeError) return 'tarball_too_large';
   if (err instanceof DecompressionBombError) return 'decompression_bomb';
   if (err instanceof RepoAccessError) return 'github_404';
@@ -219,6 +227,7 @@ export async function executeReview(ctx: ReviewContext, budgets: ReviewBudgets =
         maxTextBytes: 100 * 1024 * 1024,
         deadlineMs: budgets.fetchMs,
         onDeadline: () => cancelBody?.(),
+        contentEncoding: tarball.contentEncoding,
       });
     })();
     const extracted = await withStageDeadline(fetchStage, budgets.fetchMs, 'fetching', () => cancelBody?.());
@@ -252,6 +261,8 @@ export async function executeReview(ctx: ReviewContext, budgets: ReviewBudgets =
         findings,
       },
       extracted.tree,
+      // Both LLM attempts share the summarize stage budget (watchdog-checked).
+      { deadlineMs: Math.max(1000, summarizeDeadline - Date.now()) },
     );
     if (Date.now() > summarizeDeadline) throw new StageTimeoutError('summarizing');
 
@@ -266,6 +277,9 @@ export async function executeReview(ctx: ReviewContext, budgets: ReviewBudgets =
       durationMs: Date.now() - startedAt,
     });
   } catch (err) {
-    await failReview(ctx.id, rowErrorFor(err)).catch(() => undefined);
+    logPipelineError(`review ${ctx.id} (${ctx.owner}/${ctx.name})`, err);
+    await failReview(ctx.id, rowErrorFor(err)).catch((dbErr: unknown) => {
+      console.error(`[vibecheck] review ${ctx.id}: failReview write failed: ${dbErr instanceof Error ? dbErr.message : String(dbErr)}`);
+    });
   }
 }
