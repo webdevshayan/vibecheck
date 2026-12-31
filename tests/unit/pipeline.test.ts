@@ -96,6 +96,30 @@ describe('submitReviewPipeline (integration, mocked GitHub)', () => {
     expect(fetchCalls.some((u) => u.includes('/tarball/'))).toBe(false);
   });
 
+  it('canonicalizes owner/name from GitHub full_name — URL casing never shapes the cache key', async () => {
+    // User typed ACME/WIDGET; GitHub says the repo is acme/widget.
+    fetchHandler = (call) => {
+      if (call.url.includes('/commits/')) return jsonResponse([{ sha: SHA }]);
+      if (call.url.includes('/tarball/')) return jsonResponse({}, 404); // not reached in this test
+      return jsonResponse(metaBody({ full_name: 'acme/widget' }));
+    };
+    const result = await submitReviewPipeline('https://github.com/ACME/WIDGET');
+    expect(result.ok).toBe(true);
+    // The API calls after meta use the canonical case returned by GitHub…
+    expect(fetchCalls.some((u) => u.includes('/repos/acme/widget/commits/'))).toBe(true);
+    await ensureSchema();
+    const db = getDb();
+    const rows = await db.select().from(reviews).where(eq(reviews.id, result.ok ? result.id : 0));
+    expect(rows[0]?.owner).toBe('acme/widget'.split('/')[0]);
+    expect(rows[0]?.name).toBe('widget');
+    // …and a differently-cased resubmit coalesces onto the SAME row (no duplicate).
+    const again = await submitReviewPipeline('https://github.com/acme/widget');
+    expect(again.ok).toBe(true);
+    if (again.ok) expect(again.id).toBe(result.ok ? result.id : -1);
+    const all = await db.select().from(reviews).where(eq(reviews.owner, 'acme'));
+    expect(all).toHaveLength(1);
+  });
+
   it('creates a pending row, executes the review, persists grades and findings', async () => {
     fetchHandler = (call) => {
       if (call.url.includes('/commits/')) return jsonResponse([{ sha: SHA }]);

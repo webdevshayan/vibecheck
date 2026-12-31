@@ -94,16 +94,25 @@ export async function submitReviewPipeline(rawUrl: string): Promise<PipelineResu
     // 3. metadata (404/private → same generic copy, no oracle)
     const meta = await getRepoMeta(guard.owner, guard.name);
 
+    // Canonicalize owner/name from GitHub's own full_name so the cache key and
+    // stored rows never depend on the URL's letter case (review 2026-12: two
+    // users typing different casing of the same repo created duplicate rows and
+    // duplicated LLM spend). Falls back to the guard values if the API payload
+    // is malformed — charset revalidated by the guard itself.
+    const canon = parseRepoUrl(`https://github.com/${meta.fullName}`);
+    const owner = canon.ok ? canon.owner : guard.owner;
+    const name = canon.ok ? canon.name : guard.name;
+
     // Fail fast on known-huge repos (docs/security.md §3) — no row, no download,
     // and no second API call for the head sha.
     if (meta.sizeKb * 1024 > cfg.tarballMaxBytes) {
       return { ok: false, code: 'repo_too_large' };
     }
 
-    const headSha = await getHeadSha(guard.owner, guard.name, meta.defaultBranch);
+    const headSha = await getHeadSha(owner, name, meta.defaultBranch);
 
     // 4. cache lookup (owner,name,sha) — succeeded rows ONLY (status='done').
-    const cached = await findCached(guard.owner, guard.name, headSha);
+    const cached = await findCached(owner, name, headSha);
     if (cached) {
       return { ok: true, id: cached.id, slug: cached.slug, cached: true, ctx: null };
     }
@@ -116,16 +125,16 @@ export async function submitReviewPipeline(rawUrl: string): Promise<PipelineResu
     //   - pending & fresh → coalesce: the in-flight run owns it; just poll
     const { row, adopted } = await insertPendingReview({
       repoUrl: guard.canonicalUrl,
-      owner: guard.owner,
-      name: guard.name,
+      owner,
+      name,
       sha: headSha,
       slug: generateSlug(),
     });
 
     const makeCtx = (): ReviewContext => ({
       id: row.id,
-      owner: guard.owner,
-      name: guard.name,
+      owner,
+      name,
       sha: headSha,
       defaultBranch: meta.defaultBranch,
       meta,
