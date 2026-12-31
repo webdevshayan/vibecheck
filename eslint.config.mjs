@@ -5,9 +5,9 @@ import { fileURLToPath } from 'node:url';
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const compat = new FlatCompat({ baseDirectory: dir });
 
-export default [
+const config = [
   {
-    ignores: ['.next/**', 'node_modules/**', 'data/**', 'drizzle/**', '.vercel/**'],
+    ignores: ['.next/**', 'node_modules/**', 'data/**', 'drizzle/**', '.vercel/**', 'next-env.d.ts'],
   },
   ...compat.extends('next/core-web-vitals', 'next/typescript'),
   {
@@ -42,3 +42,5 @@ export default [
     },
   },
 ];
+
+export default config;
