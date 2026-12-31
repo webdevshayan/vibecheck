@@ -129,7 +129,7 @@ describe('summarizeFindings — LLM boundary (security.md §5)', () => {
 
   it('echoed findings payload → corrective retry produces the summary', async () => {
     let calls = 0;
-    globalThis.fetch = (async (_url: string | URL, init?: RequestInit) => {
+    globalThis.fetch = (async (_url: string | URL, _init?: RequestInit) => {
       calls += 1;
       if (calls === 1) {
         // The model parrots the input back (observed in production with the

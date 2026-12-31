@@ -136,8 +136,8 @@ jobs:
   'tests/util.test.ts': 'test("x", () => {});\n',
 };
 
-/** Minimal ustar writer (headers + PAX for >100-char paths) + gzip. */
-export function buildTarGz(files: Array<{ path: string; data: Buffer | string }>, prefix?: string): Buffer {
+/** Minimal ustar writer (headers + PAX for >100-char paths), uncompressed. */
+export function buildTar(files: Array<{ path: string; data: Buffer | string }>, prefix?: string): Buffer {
   const chunks: Buffer[] = [];
   for (const file of files) {
     const data = Buffer.isBuffer(file.data) ? file.data : Buffer.from(file.data, 'utf8');
@@ -162,7 +162,31 @@ export function buildTarGz(files: Array<{ path: string; data: Buffer | string }>
     chunks.push(padded(data));
   }
   chunks.push(Buffer.alloc(1024)); // two zero blocks
-  return gzipSyncNow(Buffer.concat(chunks));
+  return Buffer.concat(chunks);
+}
+
+/** gzip-wrapped tar (the shape the real GitHub tarball endpoint serves). */
+export function buildTarGz(files: Array<{ path: string; data: Buffer | string }>, prefix?: string): Buffer {
+  return gzipSyncNow(buildTar(files, prefix));
+}
+
+/**
+ * A network-shaped ReadableStream: body delivered in ~16KB chunks (real
+ * GitHub responses stream in many chunks — a single-buffer mock hides
+ * chunk-boundary bugs).
+ */
+export function chunkedBodyStream(buffer: Buffer, chunkSize = 16384): ReadableStream<Uint8Array> {
+  let offset = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset >= buffer.length) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(new Uint8Array(buffer.subarray(offset, Math.min(offset + chunkSize, buffer.length))));
+      offset += chunkSize;
+    },
+  });
 }
 
 function padded(data: Buffer): Buffer {

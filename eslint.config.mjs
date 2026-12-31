@@ -14,6 +14,8 @@ const config = [
     rules: {
       // security.md §5.3: never render LLM output (or anything else) as raw HTML.
       'react/no-danger': 'error',
+      // Test mocks accept unused leading-underscore params by convention.
+      '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
     },
   },
   {
