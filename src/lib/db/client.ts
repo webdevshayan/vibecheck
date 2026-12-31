@@ -78,6 +78,14 @@ const memoSchema = globalThis as unknown as { __vibecheckSchemaReady?: Promise<v
 export function ensureSchema(): Promise<void> {
   memoSchema.__vibecheckSchemaReady ??= (async () => {
     const client = getLibsqlClient();
+    const cfg = getAppConfig();
+    // Local file DBs: WAL + busy timeout so concurrent writers (the after()
+    // pipeline) and readers never hard-fail with SQLITE_BUSY under contention.
+    // Remote libsql:// manages this server-side; pragmas stay local-only.
+    if (cfg.databaseUrl.startsWith('file:')) {
+      await client.execute('PRAGMA busy_timeout = 5000').catch(() => undefined);
+      await client.execute('PRAGMA journal_mode = WAL').catch(() => undefined);
+    }
     await client.batch(SCHEMA_SQL.map((sql) => ({ sql, args: [] })), 'write');
   })();
   return memoSchema.__vibecheckSchemaReady;

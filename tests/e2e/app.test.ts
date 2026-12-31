@@ -223,6 +223,11 @@ beforeAll(async () => {
     const res = await fetch(`http://127.0.0.1:${appPort}/api/health`);
     return res.ok;
   }, 60_000, 'next server readiness');
+
+  // One shared read client with a busy timeout — the app's after() pipeline
+  // writes concurrently with these polling reads (cross-process SQLite).
+  sharedDbClient = createClient({ url: `file:${dbPath}` });
+  await sharedDbClient.execute('PRAGMA busy_timeout = 5000');
 }, 240_000);
 
 afterAll(async () => {
@@ -261,8 +266,11 @@ async function submitViaServerAction(repoUrl: string, ip?: string): Promise<void
   if (res.status >= 500) throw new Error(`action POST failed with ${res.status}`);
 }
 
+let sharedDbClient: ReturnType<typeof createClient> | null = null;
+
 function dbClient() {
-  return createClient({ url: `file:${dbPath}` });
+  if (!sharedDbClient) throw new Error('dbClient used before beforeAll initialized it');
+  return sharedDbClient;
 }
 
 async function pollDoneReview(timeoutMs = 45_000): Promise<{ id: number; slug: string; grades: string; findings: string; llm_summary: string | null }> {
