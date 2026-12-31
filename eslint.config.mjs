@@ -27,9 +27,14 @@ export default [
         {
           patterns: [
             {
-              group: ['@/*', '../../*', 'next/*', 'react', 'react-dom', '*'],
+              group: ['@/*', '../github/**', '../db/**', '../llm/**', '../checks/**', '../review/**', '../config*'],
               message:
-                'lib/report-card is a zero-dependency module (docs/architecture.md §3): only relative imports inside lib/report-card are allowed.',
+                'lib/report-card must not import other lib/ modules (docs/architecture.md §3, Beacon-vendorable).',
+            },
+            {
+              group: ['next/*', 'react', 'react-dom', 'zod', 'drizzle-orm*', '@libsql/*', '@vercel/*'],
+              message:
+                'lib/report-card is a zero-dependency module (docs/architecture.md §3); the module-graph unit test enforces this exhaustively.',
             },
           ],
         },
