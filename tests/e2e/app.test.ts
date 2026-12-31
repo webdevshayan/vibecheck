@@ -78,6 +78,32 @@ function buildTarGzE2E(): Buffer {
   return gzipSync(Buffer.concat(chunks), { level: 1 });
 }
 
+/** Minimal deterministic tarball for ad-hoc repos (rate-limit E2E). */
+function buildMiniTarGz(owner: string, name: string): Buffer {
+  const chunks: Buffer[] = [];
+  const files = [`${owner}-${name}-${SHA.slice(0, 7)}/README.md`, `${owner}-${name}-${SHA.slice(0, 7)}/LICENSE`];
+  const contents = ['# mini\n', 'MIT License\n\nPermission is hereby granted, free of charge.\n'];
+  files.forEach((path, i) => {
+    const buf = Buffer.from(contents[i] ?? '', 'utf8');
+    const block = Buffer.alloc(512, 0);
+    block.write(path.slice(0, 100), 0, 100, 'utf8');
+    block.write('0000644\0', 100, 8, 'utf8');
+    block.write(buf.length.toString(8).padStart(11, '0') + '\0', 124, 12, 'utf8');
+    block.write('        ', 148, 8, 'utf8');
+    block.write('0', 156, 1, 'utf8');
+    block.write('ustar\0', 257, 6, 'utf8');
+    block.write('00', 263, 2, 'utf8');
+    let checksum = 0;
+    for (let j = 0; j < 512; j++) checksum += block[j] ?? 0;
+    block.write(checksum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'utf8');
+    chunks.push(block, buf);
+    const rem = buf.length % 512;
+    if (rem !== 0) chunks.push(Buffer.alloc(512 - rem));
+  });
+  chunks.push(Buffer.alloc(1024));
+  return gzipSync(Buffer.concat(chunks), { level: 1 });
+}
+
 function jsonHandler(server: Server, handler: (req: { url?: string; method?: string }) => { status: number; body?: Buffer; headers?: Record<string, string> }): void {
   server.on('request', (req, res) => {
     const result = handler(req);
@@ -108,33 +134,36 @@ beforeAll(async () => {
   ghServer = gh;
   jsonHandler(gh, (req) => {
     const url = req.url ?? '';
-    if (url.startsWith(`/repos/${OWNER}/${NAME}/commits/`)) {
-      return { status: 200, body: Buffer.from(JSON.stringify([{ sha: SHA }])) };
+    // Serve ANY owner/repo so the rate-limit E2E can submit distinct repos.
+    const repoMatch = /^\/repos\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)/.exec(url);
+    if (!repoMatch) return { status: 404, body: Buffer.from('{}') };
+    const owner = repoMatch[1] ?? 'unknown';
+    const name = repoMatch[2] ?? 'unknown';
+    const sha = SHA;
+    if (url.includes('/commits/')) {
+      return { status: 200, body: Buffer.from(JSON.stringify([{ sha }])) };
     }
-    if (url.startsWith(`/repos/${OWNER}/${NAME}/tarball/`)) {
-      const tar = buildTarGzE2E();
+    if (url.includes('/tarball/')) {
+      const tar = owner === OWNER && name === NAME ? buildTarGzE2E() : buildMiniTarGz(owner, name);
       return { status: 200, body: tar, headers: { 'content-type': 'application/x-gzip' } };
     }
-    if (url.startsWith(`/repos/${OWNER}/${NAME}`)) {
-      return {
-        status: 200,
-        body: Buffer.from(
-          JSON.stringify({
-            full_name: `${OWNER}/${NAME}`,
-            default_branch: 'main',
-            pushed_at: new Date(Date.now() - 3 * 86_400_000).toISOString(),
-            created_at: '2025-01-01T00:00:00Z',
-            language: 'TypeScript',
-            stargazers_count: 7,
-            size: 120,
-            archived: false,
-            private: false,
-            license: { spdx_id: 'MIT' },
-          }),
-        ),
-      };
-    }
-    return { status: 404, body: Buffer.from('{}') };
+    return {
+      status: 200,
+      body: Buffer.from(
+        JSON.stringify({
+          full_name: `${owner}/${name}`,
+          default_branch: 'main',
+          pushed_at: new Date(Date.now() - 3 * 86_400_000).toISOString(),
+          created_at: '2025-01-01T00:00:00Z',
+          language: 'TypeScript',
+          stargazers_count: 7,
+          size: 120,
+          archived: false,
+          private: false,
+          license: { spdx_id: 'MIT' },
+        }),
+      ),
+    };
   });
   await new Promise<void>((resolve) => gh.listen(0, '127.0.0.1', resolve));
   ghPort = (gh.address() as { port: number }).port;
@@ -179,7 +208,7 @@ beforeAll(async () => {
         LLM_API_KEY: 'e2e-key',
         LLM_MODEL: 'e2e-model',
         RATE_LIMIT_SALT: 'e2e-salt',
-        RATE_LIMIT_PER_HOUR: '10',
+        RATE_LIMIT_PER_HOUR: '5',
         NEXT_TELEMETRY_DISABLED: '1',
       },
     },
@@ -212,15 +241,17 @@ function findActionId(): string {
   throw new Error('submitReview action id not found in server-reference-manifest.json');
 }
 
-async function submitViaServerAction(repoUrl: string): Promise<void> {
+async function submitViaServerAction(repoUrl: string, ip?: string): Promise<void> {
   const actionId = findActionId();
   const form = new FormData();
   form.set(`$ACTION_ID_${actionId}`, '');
   form.set('url', repoUrl);
+  const headers: Record<string, string> = { Origin: `http://127.0.0.1:${appPort}` };
+  if (ip) headers['x-forwarded-for'] = ip; // no proxy locally — simulates a distinct client IP
   const res = await fetch(`http://127.0.0.1:${appPort}/`, {
     method: 'POST',
     body: form,
-    headers: { Origin: `http://127.0.0.1:${appPort}` },
+    headers,
     redirect: 'manual',
   });
   await res.arrayBuffer().catch(() => undefined);
@@ -348,10 +379,55 @@ describe('VibeCheck E2E — booted app with mocked GitHub + LLM', () => {
     expect(res2.status).toBe(404);
   });
 
-  it('/api/health reports ok', async () => {
+  it('/api/health reports ok with the documented shape', async () => {
     const res = await fetch(`http://127.0.0.1:${appPort}/api/health`);
     const body = (await res.json()) as Record<string, unknown>;
     expect(res.status).toBe(200);
     expect(body['ok']).toBe(true);
+    expect(body['status']).toBe('ok');
+    expect(body['persistent']).toBe(true);
+    expect(body['degraded']).toBe(false);
+    expect(typeof body['cacheHits']).toBe('number');
+    expect(typeof body['cacheMisses']).toBe('number');
+  });
+
+  it('cache-hit: resubmitting the same commit returns instantly with no new work', async () => {
+    const healthBefore = (await (await fetch(`http://127.0.0.1:${appPort}/api/health`)).json()) as { cacheHits: number };
+    const start = Date.now();
+    await submitViaServerAction(`https://github.com/${OWNER}/${NAME}`);
+    const elapsed = Date.now() - start;
+    const healthAfter = (await (await fetch(`http://127.0.0.1:${appPort}/api/health`)).json()) as { cacheHits: number };
+    expect(healthAfter.cacheHits).toBe(healthBefore.cacheHits + 1);
+    expect(elapsed).toBeLessThan(1500); // release-plan v0.4: cache-hit ≤1.5s p95
+  });
+
+  it('landing page lists recent public reviews once one exists', async () => {
+    const res = await fetch(`http://127.0.0.1:${appPort}/`);
+    const html = (await res.text()).replaceAll('<!-- -->', ''); // drop React text separators
+    expect(html).toContain('Recent public reviews');
+    expect(html).toContain(`${OWNER}/${NAME}`);
+  });
+
+  it('6th review in an hour from one IP is rate-limited (exactly 5 rows)', async () => {
+    const client = dbClient();
+    const ip = '203.0.113.77';
+    for (let i = 1; i <= 6; i++) {
+      await submitViaServerAction(`https://github.com/rate-limited/repo-${i}`, ip);
+    }
+    await waitFor(async () => {
+      const rows = await client.execute("SELECT COUNT(*) AS n FROM reviews WHERE owner = 'rate-limited'");
+      return Number(rows.rows[0]?.['n']) >= 5;
+    }, 30_000, 'five reviews from the rate-limited IP');
+    const rows = await client.execute("SELECT COUNT(*) AS n FROM reviews WHERE owner = 'rate-limited'");
+    expect(Number(rows.rows[0]?.['n'])).toBe(5); // the 6th was refused before any row
+  });
+
+  it('rate_limits stores no raw IPs', async () => {
+    const client = dbClient();
+    const rows = await client.execute('SELECT key FROM rate_limits');
+    for (const row of rows.rows) {
+      const key = String(row['key']);
+      expect(key).toMatch(/^[0-9a-f]{64}$/);
+    }
   });
 });
