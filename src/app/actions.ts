@@ -4,6 +4,7 @@ import { after } from 'next/server';
 import { headers } from 'next/headers';
 import { submitReviewPipeline, executeReview } from '@/lib/review/pipeline';
 import { getReviewById, reconcileStale } from '@/lib/db/reviews';
+import { ensureSchema } from '@/lib/db/client';
 import { consumeRateLimit, ipFromHeaders, rateLimitKey, tryAcquireSlot, releaseSlot } from '@/lib/db/rate-limit';
 import type { ReviewErrorCode } from '@/lib/errors';
 
@@ -21,6 +22,11 @@ export type ReviewStatusResult = { status: string } | null;
  */
 export async function submitReview(rawUrl: string | FormData): Promise<SubmitResult> {
   const input = typeof rawUrl === 'string' ? rawUrl : String(rawUrl.get('url') ?? '');
+
+  // Idempotent DDL FIRST: a direct action POST (no landing GET first) or a
+  // recycled serverless /tmp DB would otherwise hit rate_limits before the
+  // tables exist and surface as an unhandled 500 (review finding, 2026-12).
+  await ensureSchema();
 
   // Abuse gates first — even cache hits cost a token (docs/security.md §4).
   const headerList = await headers();
