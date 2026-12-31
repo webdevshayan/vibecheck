@@ -88,15 +88,32 @@ export function releaseSlot(key: string): void {
   else map.set(key, current - 1);
 }
 
-/** IP extraction: first Vercel-controlled proxy hop only (security.md §4). */
+/**
+ * IP extraction (security.md §4). Preference order:
+ * 1. `x-vercel-forwarded-for` — set by Vercel's edge to the IP that connected
+ *    directly to it; client-supplied copies are overwritten by the platform,
+ *    so it cannot be spoofed (docs/security.md §4; survives even a proxy
+ *    sitting in front of Vercel, where plain x-forwarded-for may be rewritten).
+ * 2. `x-forwarded-for` — on Vercel the edge overwrites it with the real client
+ *    IP ("we currently overwrite the X-Forwarded-For header ... to prevent IP
+ *    spoofing"); off-platform (`next start`) Next.js injects the socket address
+ *    when absent. First entry only (closest to the client that hit our edge).
+ * 3. `x-real-ip` / `unknown` fallbacks.
+ * The RFC 7239 `Forwarded:` header is deliberately NEVER read — it is purely
+ * client-controlled in every environment this app runs in.
+ */
 export function ipFromHeaders(headers: Headers): string {
-  const forwarded = headers.get('x-forwarded-for');
-  if (forwarded) {
-    const first = forwarded
+  const firstEntry = (value: string | null): string | null => {
+    if (!value) return null;
+    const first = value
       .split(',')
       .map((part) => part.trim())
       .find((part) => part.length > 0);
-    if (first) return first;
-  }
-  return headers.get('x-real-ip')?.trim() || 'unknown';
+    return first ?? null;
+  };
+  return (
+    firstEntry(headers.get('x-vercel-forwarded-for')) ??
+    firstEntry(headers.get('x-forwarded-for')) ??
+    (headers.get('x-real-ip')?.trim() || 'unknown')
+  );
 }

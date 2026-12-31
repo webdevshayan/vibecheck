@@ -104,4 +104,29 @@ describe('ipFromHeaders — first proxy hop only', () => {
     expect(ipFromHeaders(new Headers())).toBe('unknown');
     expect(ipFromHeaders(new Headers({ 'x-forwarded-for': '  ,  10.0.0.2' }))).toBe('10.0.0.2');
   });
+
+  // Security review 2026-12, attack #1: the rate-limit key must be derived
+  // from the platform-controlled header when present, so client-supplied
+  // x-forwarded-for / x-real-ip cannot mint fresh windows on Vercel.
+  it('prefers x-vercel-forwarded-for (edge-set, unspoofable) over client headers', () => {
+    expect(
+      ipFromHeaders(
+        new Headers({
+          'x-vercel-forwarded-for': '198.51.100.9',
+          'x-forwarded-for': '6.6.6.6',
+          'x-real-ip': '7.7.7.7',
+        }),
+      ),
+    ).toBe('198.51.100.9');
+    expect(ipFromHeaders(new Headers({ 'x-vercel-forwarded-for': '198.51.100.9, 10.0.0.1' }))).toBe('198.51.100.9');
+    // absent → the documented fallback chain still applies
+    expect(
+      ipFromHeaders(new Headers({ 'x-forwarded-for': '6.6.6.6', 'x-real-ip': '7.7.7.7' })),
+    ).toBe('6.6.6.6');
+  });
+
+  it('never reads the RFC 7239 Forwarded header (purely client-controlled)', () => {
+    const h = new Headers({ Forwarded: 'for=9.9.9.9;host=evil' });
+    expect(ipFromHeaders(h)).toBe('unknown');
+  });
 });
