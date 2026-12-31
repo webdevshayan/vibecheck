@@ -1,11 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import { Readable } from 'node:stream';
+import { gzipSync } from 'node:zlib';
 import { extractTarball, isPathSafe, DecompressionBombError, CorruptTarballError, detectCompression } from '../../src/lib/github/tarball';
 import { TarballTooLargeError } from '../../src/lib/github/client';
 import { buildTar, buildTarGz, chunkedBodyStream } from '../helpers/fixtures';
 
 function streamFrom(buffer: Buffer): ReadableStream<Uint8Array> {
   return Readable.toWeb(Readable.from([buffer])) as ReadableStream<Uint8Array>;
+}
+
+/** gzip-wrap a hand-built raw tar (the shape the real GitHub endpoint serves). */
+function buildTarGzWrapped(rawTar: Buffer): Buffer {
+  return gzipSync(rawTar, { level: 1 });
 }
 
 const DEFAULTS = {
@@ -176,7 +182,75 @@ describe('isPathSafe — tar-slip filter', () => {
     ['/absolute/path', false],
     ['a//b', false],
     ['has\0nul', false],
+    // security review 2026-12 (attack #4): dot segments are meaningless in
+    // tree keys and normalize to other paths on real filesystems — drop them.
+    ['a/./b', false],
+    ['./hidden.ts', false],
+    ['.', false],
+    ['..', false],
   ])('%j → %j', (path, expected) => {
     expect(isPathSafe(path)).toBe(expected);
+  });
+});
+
+describe('PAX path-record tar-slip (attack #4: slip via extended headers)', () => {
+  /** Correct-length PAX record: "<len> <key>=<value>\n" where len includes everything. */
+  function paxRecord(key: string, value: string): string {
+    let digits = 1;
+    for (;;) {
+      const total = ` ${key}=${value}\n`.length + digits;
+      const next = String(total).length;
+      if (next === digits) return `${total} ${key}=${value}\n`;
+      digits = next;
+    }
+  }
+
+  function header512(name: string, size: number, type: string): Buffer {
+    const block = Buffer.alloc(512, 0);
+    block.write(name.slice(0, 100), 0, 100, 'utf8');
+    block.write('0000644\0', 100, 8, 'utf8');
+    block.write(size.toString(8).padStart(11, '0') + '\0', 124, 12, 'utf8');
+    block.write('        ', 148, 8, 'utf8');
+    block.write(type, 156, 1, 'utf8');
+    block.write('ustar\0', 257, 6, 'utf8');
+    block.write('00', 263, 2, 'utf8');
+    let checksum = 0;
+    for (let i = 0; i < 512; i++) checksum += block[i] ?? 0;
+    block.write(checksum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'utf8');
+    return block;
+  }
+
+  function padded(buf: Buffer): Buffer {
+    return Buffer.concat([buf, Buffer.alloc((512 - (buf.length % 512)) % 512)]);
+  }
+
+  it('drops a PAX `path` record that traverses out of the tree', async () => {
+    const record = Buffer.from(paxRecord('path', '../../pax-escaped.sh'), 'utf8');
+    const data = Buffer.from('# evil payload\n', 'utf8');
+    const tar = Buffer.concat([
+      header512('./PaxHeaders/innocent', record.length, 'x'),
+      padded(record),
+      header512('placeholder-name', data.length, '0'),
+      padded(data),
+      Buffer.alloc(1024),
+    ]);
+    const { tree, droppedEntries } = await extractTarball(streamFrom(buildTarGzWrapped(tar)), DEFAULTS);
+    expect(droppedEntries).toBe(1);
+    expect(Object.keys(tree)).toEqual([]); // the slip never lands in the tree
+  });
+
+  it('keeps a PAX `path` record that is a normal in-tree path', async () => {
+    const record = Buffer.from(paxRecord('path', 'pax/renamed.ts'), 'utf8');
+    const data = Buffer.from('export const ok = 1;\n', 'utf8');
+    const tar = Buffer.concat([
+      header512('./PaxHeaders/innocent', record.length, 'x'),
+      padded(record),
+      header512('placeholder-name', data.length, '0'),
+      padded(data),
+      Buffer.alloc(1024),
+    ]);
+    const { tree, droppedEntries } = await extractTarball(streamFrom(buildTarGzWrapped(tar)), DEFAULTS);
+    expect(droppedEntries).toBe(0);
+    expect(tree['pax/renamed.ts']?.text).toContain('export const ok');
   });
 });

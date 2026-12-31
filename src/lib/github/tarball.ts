@@ -82,12 +82,12 @@ function isTextEligible(path: string, bytes: number): boolean {
   return TEXT_EXTENSIONS.has(base.slice(dot + 1).toLowerCase());
 }
 
-/** Drop tar-slip entries: absolute paths, `..` segments, NUL bytes. */
+/** Drop tar-slip entries: absolute paths, `..`/`.` segments, NUL bytes. */
 export function isPathSafe(rawPath: string): boolean {
   if (rawPath.includes('\0')) return false;
   if (rawPath.startsWith('/') || rawPath.startsWith('\\')) return false;
   const segs = rawPath.split('/');
-  return !segs.some((s) => s === '..' || s === '');
+  return !segs.some((s) => s === '..' || s === '.' || s === '');
 }
 
 interface TarHeader {
@@ -144,6 +144,14 @@ class ByteReader {
   private buffer: Buffer = Buffer.alloc(0);
   private decompressedBytes = 0;
   private exhausted = false;
+  /**
+   * Set when one of OUR caps fired. When the decompression ceiling aborts the
+   * stream mid-flight, gunzip can surface its own Z_* error before (or instead
+   * of) the error we threw — the caller classifies by this cause, not the
+   * symptom (review 2026-12: a 300MB bomb used to be misclassified as
+   * tarball_corrupt depending on timing).
+   */
+  capError: Error | null = null;
 
   constructor(
     private readonly iter: AsyncIterator<Uint8Array>,
@@ -154,7 +162,10 @@ class ByteReader {
 
   private track(buf: Buffer): void {
     this.decompressedBytes += buf.length;
-    if (this.decompressedBytes > this.maxDecompressedBytes) throw new DecompressionBombError();
+    if (this.decompressedBytes > this.maxDecompressedBytes) {
+      this.capError = new DecompressionBombError();
+      throw this.capError;
+    }
     if (Date.now() > this.deadline) {
       this.onDeadline?.();
       throw new Error('tarball_timeout');
@@ -390,9 +401,10 @@ export async function extractTarball(body: ReadableStream<Uint8Array>, opts: Ext
     pipePromise.catch(() => undefined);
   }
 
+  let reader: ByteReader | null = null;
   try {
     const iter = decompressed[Symbol.asyncIterator]();
-    const reader = new ByteReader(iter, opts.maxDecompressedBytes, deadline, opts.onDeadline);
+    reader = new ByteReader(iter, opts.maxDecompressedBytes, deadline, opts.onDeadline);
 
     const scanned: Array<{ path: string; size: number; data: Buffer | null }> = [];
     for await (const entry of tarEntries(reader, opts.maxFiles)) {
@@ -427,6 +439,11 @@ export async function extractTarball(body: ReadableStream<Uint8Array>, opts: Ext
       tree[relPath] = treeEntry;
     }
   } catch (err) {
+    // Our own caps take precedence over gunzip's Z_* teardown noise: when the
+    // decompression ceiling aborts the stream mid-flight, gunzip can surface
+    // its own error first — classify by cause, not by symptom.
+    if (reader?.capError) throw reader.capError;
+    if (err instanceof DecompressionBombError || err instanceof TarballTooLargeError) throw err;
     if (isZlibError(err) || (err instanceof Error && err.message === 'tar_corrupt')) {
       throw new CorruptTarballError();
     }
