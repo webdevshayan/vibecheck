@@ -65,3 +65,5 @@ The report-card engine (`lib/report-card/`) is a pure, zero-dependency module â€
 ## License
 
 MIT â€” see [LICENSE](LICENSE).
+
+> CI runs lint/typecheck/build/tests on every push and PR (Node 20, 10m timeout); `main` auto-deploys to Vercel.
