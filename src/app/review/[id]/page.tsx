@@ -1,9 +1,16 @@
+import type { Metadata } from 'next';
 import { notFound, redirect } from 'next/navigation';
 import { getReviewById, reconcileStale } from '@/lib/db/reviews';
 import { ensureSchema } from '@/lib/db/client';
 import { ProgressView, ReviewFailure } from '@/components/ProgressView';
 
 export const dynamic = 'force-dynamic';
+
+// Live progress is a transient per-submission page — never index it
+// (robots.txt also disallows /review/; this is the belt to its braces).
+export const metadata: Metadata = {
+  robots: { index: false, follow: false },
+};
 
 // Retry submissions post through the landing page, but keep this segment at the
 // documented budget too (the poller's reconciliation and action calls land here).

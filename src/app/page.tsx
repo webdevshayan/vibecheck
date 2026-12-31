@@ -1,3 +1,4 @@
+import type { Metadata } from 'next';
 import { ReviewForm } from '@/components/ReviewForm';
 import { ensureSchema } from '@/lib/db/client';
 import { listRecentDone } from '@/lib/db/reviews';
@@ -5,6 +6,10 @@ import { LETTER_COLORS } from '@/lib/report-card/letters';
 import type { GradeLetter, ReportCard } from '@/lib/report-card/types';
 
 export const dynamic = 'force-dynamic';
+
+export const metadata: Metadata = {
+  alternates: { canonical: '/' },
+};
 
 /**
  * The landing route also dispatches the submitReview server action (POST) and

@@ -19,6 +19,7 @@ const RawEnv = z.object({
   TARBALL_MAX_BYTES: z.coerce.number().int().positive().optional(),
   RATE_LIMIT_PER_HOUR: z.coerce.number().int().positive().optional(),
   RATE_LIMIT_SALT: z.string().min(1).optional(),
+  SITE_URL: z.string().url().optional(),
 });
 
 export interface AppConfig {
@@ -37,12 +38,15 @@ export interface AppConfig {
   tarballMaxBytes: number;
   rateLimitPerHour: number;
   rateLimitSalt: string;
+  /** Public origin used for canonical URLs, OG images, robots.txt and sitemap.xml (SEO). */
+  siteUrl: string;
   isProduction: boolean;
 }
 
 const DEFAULT_GH_API_BASE = 'https://api.github.com';
 const DEFAULT_TARBALL_MAX_BYTES = 52_428_800; // 50MB
 const DEFAULT_RATE_LIMIT_PER_HOUR = 5;
+const DEFAULT_SITE_URL = 'https://vibecheck-lac-kappa.vercel.app';
 const DEV_DB_URL = 'file:./data/vibecheck.db';
 const FALLBACK_DB_URL = 'file:/tmp/vibecheck.db';
 
@@ -88,6 +92,7 @@ function buildConfig(env: NodeJS.ProcessEnv): AppConfig {
     rateLimitPerHour: e.RATE_LIMIT_PER_HOUR ?? DEFAULT_RATE_LIMIT_PER_HOUR,
     // security.md §6: prod rotates daily (see lib/db/rate-limit.ts); dev is fixed.
     rateLimitSalt: e.RATE_LIMIT_SALT ?? 'dev-fixed-salt',
+    siteUrl: (e.SITE_URL ?? DEFAULT_SITE_URL).replace(/\/+$/, ''),
     isProduction,
   };
 }

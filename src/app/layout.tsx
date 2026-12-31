@@ -1,12 +1,37 @@
 import type { Metadata } from 'next';
 import type { ReactNode } from 'react';
 import Link from 'next/link';
+import { getAppConfig } from '@/lib/config';
 import './globals.css';
 
+const siteUrl = getAppConfig().siteUrl;
+
 export const metadata: Metadata = {
-  title: 'VibeCheck — instant repo report cards',
+  // metadataBase resolves the relative canonical/OG/Twitter URLs below —
+  // without it Next.js emits a build warning and emits relative og:image URLs
+  // that scrapers cannot follow.
+  metadataBase: new URL(siteUrl),
+  title: {
+    default: 'VibeCheck — instant repo report cards',
+    template: '%s | VibeCheck',
+  },
   description:
     'Paste a public GitHub repo URL and get a grade A–F plus Security / Tests / Docs / Architecture sub-grades, 3 hot spots and 3 strengths.',
+  openGraph: {
+    type: 'website',
+    siteName: 'VibeCheck',
+    url: siteUrl,
+    title: 'VibeCheck — instant repo report cards',
+    description:
+      'Paste a public GitHub repo URL and get a grade A–F plus Security / Tests / Docs / Architecture sub-grades, 3 hot spots and 3 strengths.',
+  },
+  twitter: {
+    card: 'summary_large_image',
+    title: 'VibeCheck — instant repo report cards',
+    description:
+      'Paste a public GitHub repo URL and get a grade A–F plus Security / Tests / Docs / Architecture sub-grades, 3 hot spots and 3 strengths.',
+  },
+  robots: { index: true, follow: true },
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {

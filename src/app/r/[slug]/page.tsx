@@ -72,7 +72,14 @@ export async function generateMetadata({ params }: { params: Promise<{ slug: str
   return {
     title,
     description,
+    // Public report pages are the SEO surface: canonical self-reference so a
+    // slug is indexed exactly once; progress pages stay out (robots.ts).
+    alternates: { canonical: `/r/${slug}` },
+    robots: { index: true, follow: true },
     openGraph: {
+      type: 'website',
+      url: `/r/${slug}`,
+      siteName: 'VibeCheck',
       title,
       description,
       images: [`/r/${slug}/opengraph-image${ogParams}`],

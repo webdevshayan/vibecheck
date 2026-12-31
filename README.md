@@ -30,6 +30,9 @@ Environment — all server-side only, never `NEXT_PUBLIC_*`:
 | `LLM_MODEL` | yes | `meta-llama/llama-3.3-70b-instruct` |
 | `TARBALL_MAX_BYTES` | no | default `52428800` (50MB per-repo cap) |
 | `RATE_LIMIT_PER_HOUR` | no | default `5` reviews/hour/IP |
+| `RATE_LIMIT_SALT` | no | salt for hashed rate-limit keys; dev: any fixed string, prod: rotated daily |
+| `GH_API_BASE` | no | internal override for tests (`https://api.github.com` default); never user-controlled |
+| `SITE_URL` | no | public origin for canonical URLs, OG images, robots.txt and sitemap.xml; defaults to the production deployment URL |
 
 ## The 9 checks
 

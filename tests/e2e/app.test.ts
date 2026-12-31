@@ -386,6 +386,47 @@ describe('VibeCheck E2E — booted app with mocked GitHub + LLM', () => {
     expect(ogImage).toContain(`o=${grades.overall.letter}`);
   });
 
+  it('SEO: canonical/OG/Twitter meta on public pages; robots.txt and sitemap.xml served', async () => {
+    const review = await pollDoneReview(5000);
+    const slug = review.slug;
+
+    // Landing: title + description + canonical + og + twitter card.
+    const home = await (await fetch(`http://127.0.0.1:${appPort}/`)).text();
+    expect(home).toMatch(/<title>[^<]+<\/title>/);
+    expect(home).toMatch(/<meta[^>]+name="description"[^>]+content="[^"]+"/);
+    expect(home).toMatch(/<link[^>]+rel="canonical"[^>]+href="https?:\/\/[^"]+"/);
+    expect(home).toMatch(/<meta[^>]+property="og:title"[^>]+content="[^"]+"/);
+    expect(home).toMatch(/<meta[^>]+property="og:image"[^>]+content="https?:\/\/[^"]+"/);
+    expect(home).toMatch(/<meta[^>]+name="twitter:card"[^>]+content="summary_large_image"/);
+
+    // Share page: self canonical + absolute og:image at the OG route.
+    const share = await (await fetch(`http://127.0.0.1:${appPort}/r/${slug}`)).text();
+    expect(share).toMatch(new RegExp(`<link[^>]+rel="canonical"[^>]+href="https?://[^"]*/r/${slug}"`));
+    const ogImage = /<meta[^>]+property="og:image"[^>]+content="([^"]+)"/.exec(share)?.[1] ?? '';
+    expect(ogImage).toMatch(/^https?:\/\//);
+    expect(ogImage).toContain(`/r/${slug}/opengraph-image`);
+    expect(share).toMatch(/<meta[^>]+name="twitter:card"[^>]+content="summary_large_image"/);
+    expect(share).toMatch(/<h1/); // semantic h1 on the indexed page
+
+    // robots.txt: public pages crawlable; /review/ + /api/ disallowed; sitemap linked.
+    const robotsRes = await fetch(`http://127.0.0.1:${appPort}/robots.txt`);
+    expect(robotsRes.status).toBe(200);
+    const robots = await robotsRes.text();
+    expect(robots).toMatch(/User-agent: \*/i);
+    expect(robots).toContain('Allow: /');
+    expect(robots).toContain('Disallow: /review/');
+    expect(robots).toContain('Disallow: /api/');
+    expect(robots).toMatch(/Sitemap: https?:\/\//);
+
+    // sitemap.xml: valid XML listing the landing page and this done review.
+    const sitemapRes = await fetch(`http://127.0.0.1:${appPort}/sitemap.xml`);
+    expect(sitemapRes.status).toBe(200);
+    const sitemap = await sitemapRes.text();
+    expect(sitemap).toContain('<urlset');
+    expect(sitemap).toMatch(/<loc>https?:\/\/[^<]+<\/loc>/);
+    expect(sitemap).toContain(`/r/${slug}</loc>`);
+  });
+
   it('OG route returns a deterministic 1200x630 PNG', async () => {
     const review = await pollDoneReview(5000);
     const grades = JSON.parse(review.grades) as { overall: { letter: string } };
