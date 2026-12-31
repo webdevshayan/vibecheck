@@ -9,6 +9,7 @@ import type { ReviewErrorCode } from '../errors';
 import { insertPendingReview, findCached, completeReview, failReview, updateReviewStatus } from '../db/reviews';
 import { ensureSchema } from '../db/client';
 import { generateSlug } from '../slug';
+import { summarizeFindings as summarize } from '../llm/summarize';
 import { getTarballStream } from '../github/client';
 
 /**
@@ -132,14 +133,29 @@ export async function executeReview(ctx: ReviewContext): Promise<void> {
     const card = computeReportCard(findings);
     if (!card.grades) throw new Error('no_gradable_checks');
 
-    // 9. LLM summarize (structured findings ONLY) — arrives in v0.3.0.
-    const llmSummary: string | null = null;
+    // 9. LLM summarize — structured findings ONLY, output untrusted/validated.
+    // On timeout/invalid output this is null and the card renders grades-only.
+    await updateReviewStatus(ctx.id, 'summarizing');
+    const llmSummary = await summarize(
+      {
+        repoName: ctx.meta.fullName,
+        grades: {
+          overall: card.grades.overall.score,
+          security: card.grades.security.score,
+          tests: card.grades.tests.score,
+          docs: card.grades.docs.score,
+          architecture: card.grades.architecture.score,
+        },
+        findings,
+      },
+      extracted.tree,
+    );
 
     // 10. persist completion
     await completeReview(ctx.id, {
       grades: JSON.stringify(card.grades),
       findings: JSON.stringify(findings),
-      llmSummary,
+      llmSummary: llmSummary ? JSON.stringify(llmSummary) : null,
       durationMs: Date.now() - startedAt,
     });
   } catch (err) {
