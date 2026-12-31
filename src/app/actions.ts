@@ -1,5 +1,8 @@
 'use server';
 
+import { after } from 'next/server';
+import { submitReviewPipeline, executeReview } from '@/lib/review/pipeline';
+import { getReviewById, reconcileStale } from '@/lib/db/reviews';
 import type { ReviewErrorCode } from '@/lib/errors';
 
 export type SubmitResult =
@@ -9,21 +12,37 @@ export type SubmitResult =
 export type ReviewStatusResult = { status: string } | null;
 
 /**
- * v0.1.0 stub action (release-plan.md): the landing form must not do anything
- * harmful before the heuristics engine lands. Every input is rejected as
- * invalid_url; the real pipeline replaces this in v0.2.0.
- *
- * Accepts a raw URL string (api.md §2 signature) or the FormData of a native
- * form submission (progressive enhancement / integration tests).
+ * submitReview (docs/api.md §2) — full pipeline per architecture.md §5.
+ * Accepts a raw URL string or the FormData of a native form submission.
+ * The heavy work runs via after() so the island can navigate to /review/{id}
+ * while grading continues server-side.
  */
 export async function submitReview(rawUrl: string | FormData): Promise<SubmitResult> {
   const input = typeof rawUrl === 'string' ? rawUrl : String(rawUrl.get('url') ?? '');
-  void input;
-  return { ok: false, code: 'invalid_url' };
+  const outcome = await submitReviewPipeline(input);
+
+  if (!outcome.ok) {
+    return { ok: false, code: outcome.code, detail: 'detail' in outcome ? outcome.detail : undefined };
+  }
+
+  if (outcome.ctx) {
+    const ctx = outcome.ctx;
+    after(async () => {
+      await executeReview(ctx);
+    });
+  }
+
+  return { ok: true, id: outcome.id, slug: outcome.slug, cached: outcome.cached };
 }
 
-/** Read-only poller for /review/{id} (docs/api.md §2). Added in v0.2.0. */
-export async function getReviewStatus(_id: number): Promise<ReviewStatusResult> {
-  void _id;
-  return null;
+/**
+ * getReviewStatus (docs/api.md §2) — read-only poller, status column only.
+ * Non-terminal rows older than 5 minutes are reconciled as failed here.
+ */
+export async function getReviewStatus(id: number): Promise<ReviewStatusResult> {
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const row = await getReviewById(id);
+  if (!row) return null;
+  const reconciled = await reconcileStale(row);
+  return { status: reconciled.status };
 }

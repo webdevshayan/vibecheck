@@ -1,3 +1,5 @@
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { createClient, type Client } from '@libsql/client';
 import { drizzle, type LibSQLDatabase } from 'drizzle-orm/libsql';
 import { getAppConfig } from '../config';
@@ -10,6 +12,17 @@ const memo = globalThis as unknown as { __vibecheckDb?: { client: Client; db: Db
 function getBundle(): { client: Client; db: Db } {
   if (!memo.__vibecheckDb) {
     const cfg = getAppConfig();
+    if (cfg.databaseUrl.startsWith('file:')) {
+      // Create the parent directory for file: DBs (e.g. ./data on first dev run).
+      const filePath = cfg.databaseUrl.slice('file:'.length);
+      if (filePath && filePath !== ':memory:' && !filePath.startsWith(':memory:')) {
+        try {
+          mkdirSync(dirname(filePath), { recursive: true });
+        } catch {
+          // Best effort — the client will surface a clearer error if it matters.
+        }
+      }
+    }
     const client = createClient({
       url: cfg.databaseUrl,
       authToken: cfg.databaseUrl.startsWith('libsql://') ? (cfg.databaseAuthToken ?? undefined) : undefined,
