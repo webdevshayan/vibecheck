@@ -22,7 +22,7 @@
     "smoke": "tsx scripts/smoke.ts"
   },
   "dependencies": {
-    "@libsql/client": "^0.15.0",
+    "@libsql/client": "^0.18.0",
     "drizzle-orm": "^0.45.4",
     "next": "^16.5.3",
     "react": "^19.1.0",
