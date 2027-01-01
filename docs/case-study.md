@@ -4,7 +4,7 @@ VibeCheck grades public GitHub repos: paste a URL, get an overall A–F plus Sec
 
 ## Bug 1: the stream was piped to gunzip twice
 
-The tarball decompressor attached the source stream to gunzip twice — `nodeSource.pipe(gunzip)` and `pipeline(nodeSource, gunzip)` in the same function — so every chunk was written twice. Why did 237 tests stay green? Our mocks handed gunzip a single buffer: the duplicated tail landed after the gzip member boundary and the tar parser ignored it. The real GitHub tarball streams in ~31 chunks; the second pipe corrupted the deflate stream mid-flight (`invalid distance too far back`, Z_DATA_ERROR), mapped to a generic `internal` code and swallowed with no log. Every real review failed; CI never saw it.
+The tarball decompressor attached the source stream to gunzip twice (`nodeSource.pipe(gunzip)` and `pipeline(nodeSource, gunzip)` in the same function), so every chunk was written twice. Why did 237 tests stay green? Our mocks handed gunzip a single buffer: the duplicated tail landed after the gzip member boundary and the tar parser ignored it. The real GitHub tarball streams in ~31 chunks; the second pipe corrupted the deflate stream mid-flight (`invalid distance too far back`, Z_DATA_ERROR), mapped to a generic `internal` code and swallowed with no log. Every real review failed; CI never saw it.
 
 The fix decompresses through `pipeline()` only, detects compression by magic bytes (0x1f 0x8b → gunzip; `ustar` at 257 → plain tar), pins `Accept-Encoding: identity`, maps corrupt bodies to a new `tarball_corrupt` code, and makes the E2E mock serve the real shape — a 302 redirect with gzip bytes streamed in 16 KB chunks.
 
@@ -20,8 +20,8 @@ An adversarial review then found the rate limit bypassable by spoofing `X-Forwar
 
 ## The engine stays deterministic
 
-`lib/report-card/` is a zero-dependency, pure-function module: structured findings in, grades and letters out — vendored into Beacon as-is. The LLM never sees code; it receives counts, paths, and flags, and writes only the blurb and hotspots. Persisted grades are the deterministic recompute — in our injection drill a mock LLM that complied with a planted prompt couldn't move the grade by a point.
+`lib/report-card/` is a zero-dependency, pure-function module: structured findings in, grades and letters out, vendored into Beacon as-is. The LLM never sees code; it receives counts, paths, and flags, and writes only the blurb and hotspots. Persisted grades are the deterministic recompute: in our injection drill a mock LLM that complied with a planted prompt couldn't move the grade by a point.
 
 ## Try it
 
-A real review (real GitHub + real OpenRouter): `webdevshayan/gork` graded **B 85.94** — Security A 98, Tests E 53, Docs A 100, Architecture A 94 — at https://vibecheck-lac-kappa.vercel.app/r/QsDqZ6T_ChtUpBQsiUhieA. After the fixes: typecheck, lint, build clean; 237 tests green (221 unit + 16 E2E).
+A real review (real GitHub + real OpenRouter): `webdevshayan/gork` graded **B 85.94** (Security A 98, Tests E 53, Docs A 100, Architecture A 94) at https://vibecheck-lac-kappa.vercel.app/r/QsDqZ6T_ChtUpBQsiUhieA. After the fixes: typecheck, lint, build clean; 237 tests green (221 unit + 16 E2E).

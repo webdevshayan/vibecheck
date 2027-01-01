@@ -88,7 +88,7 @@ data/                         # gitignored; local sqlite lives here
 ## 4. RSC-by-default policy
 
 - Every page/route is a **React Server Component** unless it *must* be interactive.
-- The only `"use client"` surfaces in v1: the landing input form (focus + submit UX) and the live-progress view on `/review/{id}`. Everything else — report card, share page, OG route — is server-rendered.
+- The only `"use client"` surfaces in v1: the landing input form (focus + submit UX) and the live-progress view on `/review/{id}`. Everything else (report card, share page, OG route) is server-rendered.
 - Server actions (`submitReview`) own all mutations. No route handlers that write, except the rate-limit-adjacent fetch endpoints listed in api.md.
 - No client-side data fetching libraries; polling on `/review/{id}` is a plain `useEffect` + `fetch('/api/health')`-style lightweight status check against the action's persisted row.
 
@@ -127,7 +127,7 @@ Progress stages surfaced on `/review/{id}` (poll the row): `validating → fetch
 
 ## 7. OG image
 
-`app/r/[slug]/opengraph-image.tsx` uses `@vercel/og` on the edge runtime. It reads **only** route params + grade letters (passed via `searchParams` set by the share page's metadata, or a tiny edge-safe KV-free lookup is avoided entirely — the page injects grades into the OG component via Next's `generateMetadata`/`opengraph-image` convention). No DB, no GitHub API, no LLM on the edge: target cold render ≤1s. Visual: report-card motif — big letter grade, four sub-grades, repo name, VibeCheck wordmark.
+`app/r/[slug]/opengraph-image.tsx` uses `@vercel/og` on the edge runtime. It reads **only** route params + grade letters (passed via `searchParams` set by the share page's metadata, or a tiny edge-safe KV-free lookup is avoided entirely: the page injects grades into the OG component via Next's `generateMetadata`/`opengraph-image` convention). No DB, no GitHub API, no LLM on the edge: target cold render ≤1s. Visual: report-card motif with a big letter grade, four sub-grades, repo name, VibeCheck wordmark.
 
 ## 8. Concurrency, caching, idempotency
 

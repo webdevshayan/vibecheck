@@ -1,6 +1,6 @@
 # vibecheck
 
-**Instant repo report cards.** Paste a public GitHub repo URL and get a grade: overall A–F plus four sub-grades — Security, Tests, Docs, Architecture — with 3 concrete hot spots (file:line + one-line fix) and 3 strengths.
+**Instant repo report cards.** Paste a public GitHub repo URL and get a grade: overall A–F plus four sub-grades (Security, Tests, Docs, Architecture) with 3 concrete hot spots (file:line + one-line fix) and 3 strengths.
 
 VibeCheck never clones and never shows your code. It downloads the tarball via the GitHub API, runs 9 deterministic heuristic checks (tests, CI, README, license, .gitignore, dependency health, TODO density, repo hygiene, commit recency), and sends only the structured scores to an LLM for a short summary. Results are cached by repo + commit, so re-grading the same commit is instant.
 
@@ -63,7 +63,7 @@ GitHub/LLM servers) shares the same config. No network is required for any test.
 | [docs/api.md](docs/api.md) | pages, server actions, endpoints, error taxonomy |
 | [docs/release-plan.md](docs/release-plan.md) | v0.1 → v0.4 milestones + acceptance criteria |
 
-The report-card engine (`lib/report-card/`) is a pure, zero-dependency module — structured findings in, grades + letters out — designed to be vendored into sibling projects (Beacon) as-is.
+The report-card engine (`lib/report-card/`) is a pure, zero-dependency module: structured findings in, grades + letters out, designed to be vendored into sibling projects (Beacon) as-is.
 
 ## License
 

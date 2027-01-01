@@ -14,7 +14,7 @@ VibeCheck is action-first: one server action does the mutation, pages do the rea
 ### `/review/{id}` — Live progress
 
 - RSC reads the row by numeric `id`; if already `done`, immediately `redirect('/r/' + slug)`. If `failed`, renders the safe error + retry button (retry = new `submitReview` call for the same canonical URL; cache/rate-limit rules still apply).
-- While `pending|fetching|analyzing|summarizing`: a small `"use client"` poller fetches `GET /api/health`-style… no — the poller fetches a **read-only action** `getReviewStatus(id)` (data-model §2 `status` column only: one integer/text column, no payload bloat). Poll interval 1.5s, exponential backoff to 3s after 10 polls, hard stop at 90s → "still working — check back at your share link".
+- While `pending|fetching|analyzing|summarizing`: a small `"use client"` poller fetches not a `GET /api/health`-style endpoint but the **read-only action** `getReviewStatus(id)` (data-model §2 `status` column only: one integer/text column, no payload bloat). Poll interval 1.5s, exponential backoff to 3s after 10 polls, hard stop at 90s → "still working — check back at your share link".
 - Stage UI maps the `status` column to a 4-step progress rail: `validating → fetching → analyzing → summarizing`. No websockets, no SSE in v1.
 
 ### `/r/{slug}` — Public share (report card)
