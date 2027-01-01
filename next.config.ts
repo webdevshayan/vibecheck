@@ -37,8 +37,8 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
-  // Fail the build on lint/type errors — CI depends on this.
-  eslint: { ignoreDuringBuilds: false },
+  // Fail the build on type errors — CI depends on this.
+  // (ESLint no longer runs during `next build` in Next 16; CI runs `npm run lint` directly.)
   typescript: { ignoreBuildErrors: false },
   poweredByHeader: false,
   async headers() {
