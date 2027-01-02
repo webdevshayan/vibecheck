@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import type { ReactNode } from 'react';
 import Link from 'next/link';
+import { headers } from 'next/headers';
 import { getAppConfig } from '@/lib/config';
 import './globals.css';
 
@@ -34,7 +35,14 @@ export const metadata: Metadata = {
   robots: { index: true, follow: true },
 };
 
-export default function RootLayout({ children }: { children: ReactNode }) {
+export default async function RootLayout({ children }: { children: ReactNode }) {
+  // proxy.ts issues the per-request CSP nonce and mirrors it into the request
+  // headers. Reading the request headers here opts every page route (including
+  // /_not-found) into dynamic rendering — static HTML would carry nonce-less
+  // inline bootstrap scripts that the nonce-based script-src blocks. Next.js
+  // stamps the nonce from the CSP request header onto its own script tags;
+  // hand `headers().get('x-nonce')` to any <Script> component added later.
+  await headers();
   return (
     <html lang="en">
       <body className="min-h-screen bg-[#0b0f17] font-sans text-slate-100 antialiased">
