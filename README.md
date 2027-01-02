@@ -65,6 +65,10 @@ GitHub/LLM servers) shares the same config. No network is required for any test.
 
 The report-card engine (`lib/report-card/`) is a pure, zero-dependency module: structured findings in, grades + letters out, designed to be vendored into sibling projects (Beacon) as-is.
 
+## Behind the code
+
+This project is built AI-assisted, and the git history shows it: some commits were written by coding agents working from a task plan, and the issue tracker mixes agent-opened plan items with human review findings. What stays human: the direction, the tradeoffs, and the sign-off on what ships. Security incidents are documented in SECURITY.md rather than scrubbed.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
